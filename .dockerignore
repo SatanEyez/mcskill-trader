@@ -1,0 +1,25 @@
+# В контейнер не должно попадать ничего лишнего — и уж точно никаких секретов.
+.git
+.gitignore
+node_modules
+**/node_modules
+**/dist
+*.log
+*.tsbuildinfo
+
+# Доступ к базе: в контейнере он приходит только переменными окружения.
+mysql-connection.env
+.env
+.env.*
+!server/.env.example
+
+# Локальное, к сайту не относится.
+art
+tmp-*
+*.mp4
+MEMORY.md
+MCSKILL_PASSPORT.md
+.DS_Store
+Thumbs.db
+.vscode
+.idea
