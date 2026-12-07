@@ -120,6 +120,14 @@ export function AdminMaintenancePage() {
     });
   }
 
+  /** «Весь сайт» отмечает все разделы: снятие галочки оставит их закрытыми. */
+  function toggleFull(checked: boolean) {
+    patch({
+      full: checked,
+      sections: checked ? MAINTENANCE_SECTION_LIST.map((section) => section.key) : draft.sections,
+    });
+  }
+
   return (
     <div className="min-h-screen bg-[#080c12]">
       <AdminHeader />
@@ -316,7 +324,7 @@ export function AdminMaintenancePage() {
                 <input
                   type="checkbox"
                   checked={draft.full}
-                  onChange={(event) => patch({ full: event.target.checked })}
+                  onChange={(event) => toggleFull(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-white/20 bg-white/[0.04]"
                 />
                 <span className="min-w-0">
@@ -324,7 +332,8 @@ export function AdminMaintenancePage() {
                     Весь сайт целиком
                   </span>
                   <span className="mt-0.5 block text-[11px] leading-relaxed text-slate-500">
-                    Включая главную страницу. Галочки ниже в этом случае не важны.
+                    Заглушка появится сразу при входе, включая главную. Снимите галочку,
+                    чтобы оставить часть разделов открытой.
                   </span>
                 </span>
               </label>

@@ -13,6 +13,8 @@ import { fetchSiteSettings, updateSiteSettings as saveSiteSettings, type SiteSet
 import {
   DEFAULT_MAINTENANCE,
   normalizeMaintenance,
+  readStoredMaintenance,
+  storeMaintenance,
 } from '../lib/maintenance';
 import { readStoredTheme, storeTheme } from '../lib/theme';
 import type { MaintenanceSettings, SiteSettings, SiteTheme } from '../types';
@@ -37,6 +39,11 @@ interface SiteSettingsContextValue {
   newYear: boolean;
   /** Режим технических работ — читается на каждом переходе по сайту. */
   maintenance: MaintenanceSettings;
+  /**
+   * Известно ли состояние техработ. `false` — первый визит, ответ API ещё
+   * не пришёл: показывать страницу нельзя, иначе мелькнёт закрытый контент.
+   */
+  settingsKnown: boolean;
   updateSettings: (patch: SiteSettingsPatch) => Promise<SiteSettings>;
   /** Перечитать настройки с сервера (например, после выхода из техработ). */
   refreshSettings: () => Promise<void>;
@@ -74,10 +81,16 @@ function normalizeSettings(data: Partial<SiteSettings> | null | undefined): Site
 export function SiteSettingsProvider({ children }: PropsWithChildren) {
   const [settings, setSettings] = useState<SiteSettings>(() => {
     const stored = readStoredTheme();
+    const storedMaintenance = readStoredMaintenance();
 
-    return stored ? normalizeSettings({ theme: stored }) : DEFAULT_SETTINGS;
+    return {
+      ...(stored ? normalizeSettings({ theme: stored }) : DEFAULT_SETTINGS),
+      maintenance: storedMaintenance ?? DEFAULT_MAINTENANCE,
+    };
   });
   const [loading, setLoading] = useState(true);
+  // Есть подсказка из прошлого визита — можно рисовать страницу сразу.
+  const [settingsKnown, setSettingsKnown] = useState(() => readStoredMaintenance() !== null);
   const [error, setError] = useState<string | null>(null);
   // Время последнего чтения настроек: техработы включают из админки в любой
   // момент, но дёргать API на каждый переход нельзя — у хостинга лимит хитов.
@@ -95,7 +108,9 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
     const normalized = normalizeSettings(data);
     lastLoadedAt.current = Date.now();
     setSettings(normalized);
+    setSettingsKnown(true);
     storeTheme(normalized.theme);
+    storeMaintenance(normalized.maintenance);
     setError(null);
 
     return normalized;
@@ -113,7 +128,10 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
         setError(cause instanceof Error ? cause.message : 'Не удалось загрузить настройки');
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!active) return;
+        setLoading(false);
+        // API не ответил — не держим посетителя на заглушке-лоадере.
+        setSettingsKnown(true);
       });
 
     // Возврат на вкладку — самый частый случай «включили техработы, пока я
@@ -164,10 +182,11 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
       halloween: settings.theme === 'halloween',
       newYear: settings.theme === 'newyear',
       maintenance: settings.maintenance,
+      settingsKnown,
       updateSettings,
       refreshSettings,
     }),
-    [settings, loading, error, updateSettings, refreshSettings],
+    [settings, loading, error, settingsKnown, updateSettings, refreshSettings],
   );
 
   return (

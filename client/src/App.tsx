@@ -81,7 +81,7 @@ function VisitTracker() {
  */
 function MaintenanceGate({ children }: { children: ReactNode }) {
   const { status } = useAuth();
-  const { maintenance, refreshSettings } = useSiteSettings();
+  const { maintenance, settingsKnown, refreshSettings } = useSiteSettings();
   const location = useLocation();
 
   // Настройки могли поменять в админке после загрузки страницы. Чтение
@@ -89,6 +89,16 @@ function MaintenanceGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refreshSettings();
   }, [location.pathname, refreshSettings]);
+
+  // Первый визит: пока не знаем состояние техработ, страницу не рисуем —
+  // иначе на мгновение мелькнёт контент, который должен быть закрыт.
+  if (!settingsKnown) {
+    return (
+      <div className="container-page py-24">
+        <PageLoader label="Открываем сайт…" />
+      </div>
+    );
+  }
 
   if (
     status !== 'loading' &&

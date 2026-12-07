@@ -65,14 +65,17 @@ export const MAINTENANCE_SECTION_LIST: MaintenanceSectionInfo[] = [
   },
 ];
 
-/** Настройки по умолчанию: режим выключен, закрыты трейды. */
+/**
+ * Настройки по умолчанию: режим выключен, но готов закрыть весь сайт —
+ * включение рубильника должно показывать заглушку сразу при входе.
+ */
 export const DEFAULT_MAINTENANCE: MaintenanceSettings = {
   enabled: false,
   title: '',
   body: '',
   until: null,
-  sections: ['trade', 'exchange'],
-  full: false,
+  sections: MAINTENANCE_SECTION_LIST.map((section) => section.key),
+  full: true,
 };
 
 /** Приводит ответ API к полному объекту — старый сервер поля не отдаёт. */
@@ -91,7 +94,8 @@ export function normalizeMaintenance(
     body: typeof input?.body === 'string' ? input.body : '',
     until: typeof input?.until === 'string' && input.until.trim() !== '' ? input.until : null,
     sections,
-    full: input?.full === true,
+    // Сервер без поля `full` считается закрывающим весь сайт.
+    full: input?.full !== false,
   };
 }
 
@@ -179,4 +183,33 @@ export function toDateTimeLocal(until: string | null): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
     date.getHours(),
   )}:${pad(date.getMinutes())}`;
+}
+
+const STORAGE_KEY = 'mcskill.trader.maintenance';
+
+/**
+ * Последнее известное состояние техработ.
+ *
+ * Нужно, чтобы при повторном входе заглушка показывалась сразу, без вспышки
+ * открытого сайта, пока грузится `/api/settings`. Источник истины — API.
+ */
+export function readStoredMaintenance(): MaintenanceSettings | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw) as Partial<MaintenanceSettings> | null;
+
+    return parsed && typeof parsed === 'object' ? normalizeMaintenance(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeMaintenance(maintenance: MaintenanceSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(maintenance));
+  } catch {
+    // Приватный режим — обойдёмся без подсказки, экран появится после ответа API.
+  }
 }

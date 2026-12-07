@@ -1,7 +1,8 @@
 import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { Clock3, LockKeyhole, Wrench } from 'lucide-react';
+import { Clock3, LockKeyhole } from 'lucide-react';
 import { Logo } from '../layout/Logo';
+import { MaintenanceArt } from './MaintenanceArt';
 import {
   formatMaintenanceUntil,
   maintenanceBodyHtml,
@@ -41,13 +42,11 @@ export function MaintenanceScreen({ maintenance }: { maintenance: MaintenanceSet
         </div>
 
         <div className="flex flex-1 items-center justify-center pb-24">
-          <div className="panel w-full max-w-2xl px-6 py-9 sm:px-10">
-            <div className="text-center">
-              <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl border border-amber-400/25 bg-amber-400/[0.08] text-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.12)]">
-                <Wrench className="h-7 w-7" aria-hidden />
-              </span>
+          <div className="panel w-full max-w-2xl px-6 py-8 sm:px-10">
+            <MaintenanceArt className="mx-auto -mt-2 w-full max-w-[420px]" />
 
-              <p className="mt-5 font-pixel text-[10px] uppercase tracking-[0.28em] text-amber-300/90">
+            <div className="text-center">
+              <p className="mt-4 font-pixel text-[10px] uppercase tracking-[0.28em] text-amber-300/90">
                 Технические работы
               </p>
               <h1 className="mt-3 text-2xl font-semibold text-white sm:text-3xl">{title}</h1>
