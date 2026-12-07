@@ -17,6 +17,8 @@ export interface Resource {
   categories: ResourceCategoryRef[];
   /** Идентификаторы всех категорий в том же порядке. */
   category_ids: string[];
+  /** Тег правила 9.11 (easy/hard/derived) или null — тогда классификация по названию. */
+  trade_tag?: TradeTag | null;
   created_at: string;
   updated_at: string;
 }
@@ -35,6 +37,9 @@ export interface ExcludedResource {
   created_at: string;
 }
 
+/** Тег правила 9.11: лёгкое, труднодоступное или производное от лёгкого. */
+export type TradeTag = 'easy' | 'hard' | 'derived';
+
 export interface ResourceInput {
   name: string;
   name_color: string | null;
@@ -43,6 +48,8 @@ export interface ResourceInput {
   category_id: string | null;
   /** Все категории предмета (основная первой). Если передано — важнее category_id. */
   category_ids?: string[];
+  /** Тег 9.11: важнее автоматической классификации по названию. */
+  trade_tag?: TradeTag | null;
 }
 
 export interface ResourceStats {
@@ -418,6 +425,27 @@ export interface SiteSettings {
   /** Производные от `theme` — оставлены для совместимости. */
   halloween_enabled: boolean;
   new_year_enabled: boolean;
+  /** Режим технических работ: что закрыто и с каким текстом. */
+  maintenance: MaintenanceSettings;
+}
+
+/** Разделы, которые можно закрыть по отдельности в режиме техработ. */
+export type MaintenanceSection = 'trade' | 'exchange' | 'catalog' | 'support' | 'news' | 'register';
+
+/** Состояние режима технических работ. */
+export interface MaintenanceSettings {
+  /** Главный рубильник. Выключен — разделы открыты, даже если отмечены. */
+  enabled: boolean;
+  /** Заголовок экрана. Пустая строка — стандартный. */
+  title: string;
+  /** Текст с разметкой — тот же формат, что тело новости. */
+  body: string;
+  /** ISO-время ожидаемого окончания работ или null. */
+  until: string | null;
+  /** Какие разделы закрыты (при `enabled`). */
+  sections: MaintenanceSection[];
+  /** Закрыт весь публичный сайт, включая главную. */
+  full: boolean;
 }
 
 // ── Статистика посещений ─────────────────────────────────────
@@ -456,4 +484,26 @@ export interface VisitorEntry {
   first_seen: string;
   last_seen: string;
   last_path: string;
+}
+
+/** Правило экономики из админки (раздел «Правила»). */
+export interface TradeRule {
+  id: string;
+  number: string;
+  title: string;
+  summary: string | null;
+  details: string | null;
+  is_enabled: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TradeRuleInput {
+  number: string;
+  title: string;
+  summary?: string | null;
+  details?: string | null;
+  is_enabled?: boolean;
+  sort_order?: number;
 }

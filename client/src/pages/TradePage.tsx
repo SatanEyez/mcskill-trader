@@ -9,6 +9,8 @@ import { TradeRulesPanel } from '../components/trade/TradeRulesPanel';
 import { ItemPickerModal } from '../components/trade/ItemPickerModal';
 import { PageLoader } from '../components/ui/Spinner';
 import { useCatalog } from '../hooks/useCatalog';
+import { fetchRules } from '../lib/api';
+import type { TradeRule } from '../types';
 import {
   MAX_TRADE_LINES,
   TRADE_STORAGE_KEY,
@@ -118,9 +120,32 @@ export function TradePage() {
     [state.sideA, state.sideB, state.coinsA, state.coinsB, resources],
   );
 
+  // Правила берём из админки: выключенные не показываем и не проверяем.
+  const [rules, setRules] = useState<TradeRule[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchRules()
+      .then((list) => {
+        if (active) setRules(list);
+      })
+      .catch(() => {
+        // Без правил проверка работает по встроенным текстам.
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const enabledRules = useMemo(
+    () => (rules.length > 0 ? new Set(rules.map((rule) => rule.number)) : undefined),
+    [rules],
+  );
+
   const rulesReport = useMemo(
-    () => checkTradeRules(calculation, resources),
-    [calculation, resources],
+    () => checkTradeRules(calculation, resources, enabledRules),
+    [calculation, resources, enabledRules],
   );
 
   const updateSide = useCallback(
@@ -355,6 +380,7 @@ export function TradePage() {
               </div>
 
               <TradeRulesPanel
+                rules={rules}
                 report={rulesReport}
                 hasContent={hasContent}
                 hasBothSides={hasBothSides}

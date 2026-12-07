@@ -1,8 +1,11 @@
 import { AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import clsx from 'clsx';
 import type { TradeRulesReport } from '../../lib/trade-rules';
+import type { TradeRule } from '../../types';
 
 interface TradeRulesPanelProps {
+  /** Правила из админки: показываем только включённые, в заданном порядке. */
+  rules: TradeRule[];
   report: TradeRulesReport;
   /** Есть предметы или монеты хотя бы с одной стороны. */
   hasContent: boolean;
@@ -27,6 +30,7 @@ const SEVERITY_STYLES = {
 } as const;
 
 export function TradeRulesPanel({
+  rules,
   report,
   hasContent,
   hasBothSides,
@@ -145,6 +149,42 @@ export function TradeRulesPanel({
           </ul>
         )}
       </div>
+
+      {/* Памятка по правилам: тексты приходят из админки. */}
+      {rules.length > 0 && (
+        <div className="mt-4 space-y-2">
+          {rules.map((rule) => (
+            <div
+              key={rule.id}
+              className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3.5 py-3"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-sky-200">
+                  п. {rule.number}
+                </span>
+                <span className="text-xs font-semibold text-white">{rule.title}</span>
+              </div>
+
+              {rule.summary && (
+                <p className="mt-1.5 break-words text-[11px] leading-relaxed text-slate-300/90">
+                  {rule.summary}
+                </p>
+              )}
+
+              {rule.details && (
+                <p className="mt-2 whitespace-pre-line break-words border-t border-white/[0.06] pt-2 text-[11px] leading-relaxed text-slate-400">
+                  {rule.details}
+                </p>
+              )}
+            </div>
+          ))}
+
+          <p className="text-[10px] leading-relaxed text-slate-500">
+            Автопроверка идёт по названиям предметов и тегам каталога — она помогает, но не
+            заменяет правила сервера.
+          </p>
+        </div>
+      )}
 
       <p className="mt-3 border-t border-white/[0.05] pt-3 text-[10px] leading-relaxed text-slate-600">
         Всегда проверяются п. 9.6 (цена в пределах минималки и потолка ×10/×5/×2) и п. 9.9 (оценка

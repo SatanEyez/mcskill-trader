@@ -5,12 +5,17 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type PropsWithChildren,
 } from 'react';
-import { fetchSiteSettings, updateSiteSettings as saveSiteSettings } from '../lib/api';
+import { fetchSiteSettings, updateSiteSettings as saveSiteSettings, type SiteSettingsPatch } from '../lib/api';
+import {
+  DEFAULT_MAINTENANCE,
+  normalizeMaintenance,
+} from '../lib/maintenance';
 import { readStoredTheme, storeTheme } from '../lib/theme';
-import type { SiteSettings, SiteTheme } from '../types';
+import type { MaintenanceSettings, SiteSettings, SiteTheme } from '../types';
 
 const DEFAULT_THEME: SiteTheme = 'default';
 
@@ -18,6 +23,7 @@ const DEFAULT_SETTINGS: SiteSettings = {
   theme: DEFAULT_THEME,
   halloween_enabled: false,
   new_year_enabled: false,
+  maintenance: DEFAULT_MAINTENANCE,
 };
 
 interface SiteSettingsContextValue {
@@ -29,7 +35,11 @@ interface SiteSettingsContextValue {
   /** Совместимость с местами, где проверялся только хэллоуин. */
   halloween: boolean;
   newYear: boolean;
-  updateSettings: (patch: Partial<SiteSettings>) => Promise<SiteSettings>;
+  /** Режим технических работ — читается на каждом переходе по сайту. */
+  maintenance: MaintenanceSettings;
+  updateSettings: (patch: SiteSettingsPatch) => Promise<SiteSettings>;
+  /** Перечитать настройки с сервера (например, после выхода из техработ). */
+  refreshSettings: () => Promise<void>;
 }
 
 const SiteSettingsContext = createContext<SiteSettingsContextValue | null>(null);
@@ -49,6 +59,7 @@ function normalizeSettings(data: Partial<SiteSettings> | null | undefined): Site
     theme,
     halloween_enabled: theme === 'halloween',
     new_year_enabled: theme === 'newyear',
+    maintenance: normalizeMaintenance(data?.maintenance),
   };
 }
 
@@ -68,6 +79,9 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Время последнего чтения настроек: техработы включают из админки в любой
+  // момент, но дёргать API на каждый переход нельзя — у хостинга лимит хитов.
+  const lastLoadedAt = useRef(0);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -77,16 +91,22 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
     root.dataset.theme = settings.theme;
   }, [settings.theme]);
 
+  const applySettings = useCallback((data: Partial<SiteSettings>) => {
+    const normalized = normalizeSettings(data);
+    lastLoadedAt.current = Date.now();
+    setSettings(normalized);
+    storeTheme(normalized.theme);
+    setError(null);
+
+    return normalized;
+  }, []);
+
   useEffect(() => {
     let active = true;
 
     fetchSiteSettings()
       .then((data) => {
-        if (!active) return;
-        const normalized = normalizeSettings(data);
-        setSettings(normalized);
-        storeTheme(normalized.theme);
-        setError(null);
+        if (active) applySettings(data);
       })
       .catch((cause) => {
         if (!active) return;
@@ -96,18 +116,44 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
         if (active) setLoading(false);
       });
 
+    // Возврат на вкладку — самый частый случай «включили техработы, пока я
+    // был на другой странице». Отдельный таймер не нужен.
+    const handleVisible = () => {
+      if (document.visibilityState !== 'visible' || !active) return;
+      if (Date.now() - lastLoadedAt.current < 15_000) return;
+
+      void fetchSiteSettings()
+        .then((data) => {
+          if (active) applySettings(data);
+        })
+        .catch(() => {
+          // Молча: фоновая проверка не должна показывать ошибку поверх сайта.
+        });
+    };
+
+    document.addEventListener('visibilitychange', handleVisible);
+
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleVisible);
     };
-  }, []);
+  }, [applySettings]);
 
-  const updateSettings = useCallback(async (patch: Partial<SiteSettings>) => {
-    const data = normalizeSettings(await saveSiteSettings(patch));
-    setSettings(data);
-    storeTheme(data.theme);
-    setError(null);
+  /** Перечитать настройки, если с прошлого раза прошло больше 45 секунд. */
+  const refreshSettings = useCallback(async () => {
+    if (Date.now() - lastLoadedAt.current < 45_000) return;
+
+    try {
+      applySettings(await fetchSiteSettings());
+    } catch {
+      // Не смогли — работаем на известном состоянии.
+    }
+  }, [applySettings]);
+
+  const updateSettings = useCallback(async (patch: SiteSettingsPatch) => {
+    const data = applySettings(await saveSiteSettings(patch));
     return data;
-  }, []);
+  }, [applySettings]);
 
   const value = useMemo<SiteSettingsContextValue>(
     () => ({
@@ -117,9 +163,11 @@ export function SiteSettingsProvider({ children }: PropsWithChildren) {
       theme: settings.theme,
       halloween: settings.theme === 'halloween',
       newYear: settings.theme === 'newyear',
+      maintenance: settings.maintenance,
       updateSettings,
+      refreshSettings,
     }),
-    [settings, loading, error, updateSettings],
+    [settings, loading, error, updateSettings, refreshSettings],
   );
 
   return (

@@ -24,6 +24,8 @@ interface FormState {
   /** Все категории предмета: первая — основная, дальше дополнительные. */
   categoryIds: string[];
   imageUrl: string;
+  /** Тег правила 9.11: '' — не задан (классификация по названию). */
+  tradeTag: '' | 'easy' | 'hard' | 'derived';
 }
 
 type FieldErrors = Partial<Record<keyof FormState, string>>;
@@ -34,6 +36,7 @@ const EMPTY_FORM: FormState = {
   price: '',
   categoryIds: [],
   imageUrl: '',
+  tradeTag: '',
 };
 
 /** Основная категория + до четырёх дополнительных. */
@@ -114,6 +117,7 @@ export function ResourceFormModal({
                 ? [resource.category_id]
                 : [],
             imageUrl: resource.image_url,
+            tradeTag: resource.trade_tag ?? '',
           }
         : {
             ...EMPTY_FORM,
@@ -245,6 +249,7 @@ export function ResourceFormModal({
       category_id: categoryIds[0] ?? null,
       category_ids: categoryIds,
       image_url: form.imageUrl.trim(),
+      trade_tag: form.tradeTag === '' ? null : form.tradeTag,
     };
 
     setSubmitting(true);
@@ -581,6 +586,30 @@ export function ResourceFormModal({
               Прямая ссылка на PNG/JPG или локальный путь. Пустое поле — будет плейсхолдер.
             </p>
           )}
+
+          <div className="mt-4">
+            <label htmlFor="resource-trade-tag" className="field-label">
+              Правило 9.11
+            </label>
+            <select
+              id="resource-trade-tag"
+              value={form.tradeTag}
+              onChange={(event) =>
+                updateField('tradeTag', event.target.value as FormState['tradeTag'])
+              }
+              className="field"
+            >
+              <option value="">Не задан — определять по названию</option>
+              <option value="easy">Лёгкодобываемое (материя, пасека, репликатор)</option>
+              <option value="derived">Производное от лёгкого — под правилом как лёгкое</option>
+              <option value="hard">Труднодоступное (энергия, эндгейм)</option>
+            </select>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+              Тег важнее автоклассификации по названию. Ставьте его предметам, которые делаются
+              из лёгких ресурсов или получаются побочно — их не должно быть в обмене на
+              труднодоступные.
+            </p>
+          </div>
 
           <div className="mt-3 flex items-center gap-3 text-[10px] uppercase tracking-[0.14em] text-slate-600">
             <span className="h-px flex-1 bg-white/[0.06]" aria-hidden />

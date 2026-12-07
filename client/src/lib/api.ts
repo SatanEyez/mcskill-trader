@@ -19,6 +19,7 @@ import type {
   ImportJob,
   ImportSummary,
   LoginResponse,
+  MaintenanceSettings,
   NewsInput,
   NewsPost,
   OnlineAdmin,
@@ -27,6 +28,8 @@ import type {
   ReportInput,
   Resource,
   ResourceInput,
+  TradeRule,
+  TradeRuleInput,
   ResourceSort,
   ResourceStats,
   SiteSettings,
@@ -818,7 +821,15 @@ export async function fetchSiteSettings(): Promise<SiteSettings> {
   return response.data;
 }
 
-export async function updateSiteSettings(input: Partial<SiteSettings>): Promise<SiteSettings> {
+/**
+ * Изменение настроек сайта. Блок техработ можно присылать частично:
+ * сервер оставит непереданные поля как были.
+ */
+export type SiteSettingsPatch = Partial<Omit<SiteSettings, 'maintenance'>> & {
+  maintenance?: Partial<MaintenanceSettings>;
+};
+
+export async function updateSiteSettings(input: SiteSettingsPatch): Promise<SiteSettings> {
   const response = await request<{ data: SiteSettings }>('/settings', {
     method: 'PUT',
     body: input,
@@ -871,7 +882,7 @@ export async function fetchVisitors(
 // ── Служебный чат ────────────────────────────────────────────
 
 export async function fetchChatRooms(): Promise<ChatRoom[]> {
-  const response = await request<{ data: ChatRoom[] }>('/chat/rooms', { auth: true });
+  const response = await request<{ data: ChatRoom[] }>('/messenger/rooms', { auth: true });
   return response.data;
 }
 
@@ -879,7 +890,7 @@ export async function createChatRoom(
   name: string,
   options: { accessLevel?: number; prefixLevel?: number } = {},
 ): Promise<ChatRoom> {
-  const response = await request<{ data: ChatRoom }>('/chat/rooms', {
+  const response = await request<{ data: ChatRoom }>('/messenger/rooms', {
     method: 'POST',
     body: {
       name,
@@ -902,7 +913,7 @@ export async function updateChatRoom(
   if (input.avatarUrl !== undefined) body.avatar_url = input.avatarUrl;
 
   const response = await request<{ data: ChatRoom }>(
-    `/chat/rooms/${encodeURIComponent(roomId)}`,
+    `/messenger/rooms/${encodeURIComponent(roomId)}`,
     { method: 'PATCH', body, auth: true },
   );
   return response.data;
@@ -910,7 +921,7 @@ export async function updateChatRoom(
 
 /** Удаление комнаты вместе с перепиской (право chat.delete). */
 export async function deleteChatRoom(roomId: string): Promise<void> {
-  await request<null>(`/chat/rooms/${encodeURIComponent(roomId)}`, {
+  await request<null>(`/messenger/rooms/${encodeURIComponent(roomId)}`, {
     method: 'DELETE',
     auth: true,
   });
@@ -922,7 +933,7 @@ export async function fetchChatAccessLevels(): Promise<{
   myLevel: number;
 }> {
   const response = await request<{ data: ChatAccessLevel[]; meta: { my_level: number } }>(
-    '/chat/access-levels',
+    '/messenger/access-levels',
     { auth: true },
   );
   return { levels: response.data, myLevel: response.meta.my_level };
@@ -939,7 +950,7 @@ export async function fetchChatMessages(
 
   const suffix = query.size > 0 ? `?${query.toString()}` : '';
   const response = await request<{ data: ChatMessage[] }>(
-    `/chat/rooms/${encodeURIComponent(roomId)}/messages${suffix}`,
+    `/messenger/rooms/${encodeURIComponent(roomId)}/messages${suffix}`,
     { auth: true },
   );
   return response.data;
@@ -951,7 +962,7 @@ export async function sendChatMessage(
   imageUrl?: string | null,
 ): Promise<ChatMessage> {
   const response = await request<{ data: ChatMessage }>(
-    `/chat/rooms/${encodeURIComponent(roomId)}/messages`,
+    `/messenger/rooms/${encodeURIComponent(roomId)}/messages`,
     {
       method: 'POST',
       body: { message, image_url: imageUrl ?? null },
@@ -962,8 +973,44 @@ export async function sendChatMessage(
 }
 
 export async function markChatRoomRead(roomId: string): Promise<void> {
-  await request<null>(`/chat/rooms/${encodeURIComponent(roomId)}/read`, {
+  await request<null>(`/messenger/rooms/${encodeURIComponent(roomId)}/read`, {
     method: 'POST',
     auth: true,
   });
+}
+
+// ── Правила экономики ─────────────────────────────────────────
+
+/** Публичный список: только включённые правила. */
+export async function fetchRules(): Promise<TradeRule[]> {
+  const response = await request<{ data: TradeRule[] }>('/rules');
+  return response.data;
+}
+
+/** Полный список для админки. */
+export async function fetchAllRules(): Promise<TradeRule[]> {
+  const response = await request<{ data: TradeRule[] }>('/rules/all', { auth: true });
+  return response.data;
+}
+
+export async function createRule(input: TradeRuleInput): Promise<TradeRule> {
+  const response = await request<{ data: TradeRule }>('/rules', {
+    method: 'POST',
+    auth: true,
+    body: input,
+  });
+  return response.data;
+}
+
+export async function updateRule(id: string, input: Partial<TradeRuleInput>): Promise<TradeRule> {
+  const response = await request<{ data: TradeRule }>(`/rules/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    auth: true,
+    body: input,
+  });
+  return response.data;
+}
+
+export async function deleteRule(id: string): Promise<void> {
+  await request<null>(`/rules/${encodeURIComponent(id)}`, { method: 'DELETE', auth: true });
 }

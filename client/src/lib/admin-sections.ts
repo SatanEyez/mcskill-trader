@@ -1,6 +1,8 @@
 import {
   BarChart3,
+  BookOpen,
   Boxes,
+  Construction,
   MessageSquareWarning,
   MessagesSquare,
   Newspaper,
@@ -55,6 +57,16 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     end: true,
   },
   {
+    key: 'rules',
+    to: '/admin/rules',
+    label: 'Правила',
+    hint: 'Тексты правил экономики: включение, правка и порядок',
+    icon: BookOpen,
+    permission: 'settings.manage',
+    inTabs: true,
+    group: 'Контент и связь',
+  },
+  {
     key: 'categories',
     to: '/admin/categories',
     label: 'Категории',
@@ -93,6 +105,16 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     permission: 'settings.manage',
     inTabs: true,
     group: 'Контент и связь',
+  },
+  {
+    key: 'maintenance',
+    to: '/admin/maintenance',
+    label: 'Тех работы',
+    hint: 'Закрыть трейды и другие разделы для посетителей',
+    icon: Construction,
+    permission: 'settings.manage',
+    inTabs: true,
+    group: 'Контроль',
   },
   {
     key: 'support',

@@ -286,6 +286,41 @@ export function useChat() {
     [setActiveRoom],
   );
 
+  // InfinityFree не умеет WebSocket, поэтому новые сообщения добираем опросом.
+  // Интервал небольшой: чат служебный, администраторов единицы.
+  useEffect(() => {
+    if (!activeRoomId) return;
+
+    let cancelled = false;
+
+    const tick = async () => {
+      if (document.hidden) return;
+
+      try {
+        const fresh = await fetchChatMessages(activeRoomId, { limit: PAGE_SIZE });
+        if (cancelled || fresh.length === 0) return;
+
+        setMessages((current) => {
+          const seen = new Set(current.map((item) => item.id));
+          const added = fresh.filter((item) => !seen.has(item.id));
+
+          return added.length > 0 ? [...current, ...added] : current;
+        });
+
+        void markRead(activeRoomId);
+      } catch {
+        // Сеть моргнула — попробуем на следующем тике.
+      }
+    };
+
+    const timer = window.setInterval(tick, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeRoomId, markRead]);
+
   // Реалтайм: Socket.io присылает новые сообщения и комнаты.
   useEffect(() => {
     const socket = getChatSocket();

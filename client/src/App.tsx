@@ -2,10 +2,11 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { LayoutGrid } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { SiteSettingsProvider } from './context/SiteSettingsContext';
+import { SiteSettingsProvider, useSiteSettings } from './context/SiteSettingsContext';
 import { ToastProvider } from './context/ToastContext';
 import { HalloweenDecor } from './components/halloween/HalloweenDecor';
 import { NewYearDecor } from './components/newyear/NewYearDecor';
+import { MaintenanceScreen } from './components/maintenance/MaintenanceScreen';
 import { HomePage } from './pages/HomePage';
 import { ResourcesPage } from './pages/ResourcesPage';
 import { TradePage } from './pages/TradePage';
@@ -25,12 +26,15 @@ import { AdminImportPage } from './pages/AdminImportPage';
 import { AdminProfilePage } from './pages/AdminProfilePage';
 import { AdminPanelPage } from './pages/AdminPanelPage';
 import { AdminNewsPage } from './pages/AdminNewsPage';
+import { AdminRulesPage } from './pages/AdminRulesPage';
+import { AdminMaintenancePage } from './pages/AdminMaintenancePage';
 import { AdminAppearancePage } from './pages/AdminAppearancePage';
 import { AdminStatsPage } from './pages/AdminStatsPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { AdminHeader } from './components/admin/AdminHeader';
 import { AdminTabs } from './components/admin/AdminTabs';
 import { PageLoader } from './components/ui/Spinner';
+import { isUnderMaintenance } from './lib/maintenance';
 import { trackVisit } from './lib/api';
 
 function ScrollToTopOnNavigate() {
@@ -68,6 +72,35 @@ function VisitTracker() {
   return null;
 }
 
+/**
+ * Гейт технических работ для публичной части.
+ *
+ * Администраторы с действующей сессией проходят всегда — техработы закрывают
+ * сайт для посетителей, а не панель. Пока токен проверяется, содержимое
+ * показываем как есть: иначе авторизованный админ увидит вспышку «работ».
+ */
+function MaintenanceGate({ children }: { children: ReactNode }) {
+  const { status } = useAuth();
+  const { maintenance, refreshSettings } = useSiteSettings();
+  const location = useLocation();
+
+  // Настройки могли поменять в админке после загрузки страницы. Чтение
+  // троттлится внутри контекста, так что переходы по сайту дешёвые.
+  useEffect(() => {
+    void refreshSettings();
+  }, [location.pathname, refreshSettings]);
+
+  if (
+    status !== 'loading' &&
+    status !== 'authenticated' &&
+    isUnderMaintenance(location.pathname, maintenance)
+  ) {
+    return <MaintenanceScreen maintenance={maintenance} />;
+  }
+
+  return <>{children}</>;
+}
+
 function RequireAdmin({ children }: { children: ReactNode }) {
   const { status } = useAuth();
   const location = useLocation();
@@ -85,6 +118,17 @@ function RequireAdmin({ children }: { children: ReactNode }) {
   }
 
   return <>{children}</>;
+}
+
+/** Оболочка админ-страницы: шапка, вкладки и контейнер. */
+function AdminShell({ children }: { children: ReactNode }) {
+  return (
+    <div className="min-h-screen bg-[#080c12]">
+      <AdminHeader />
+      <AdminTabs />
+      <main className="container-page pb-16 pt-6">{children}</main>
+    </div>
+  );
 }
 
 function RequirePermission({
@@ -153,13 +197,62 @@ export function App() {
             <VisitTracker />
             <div className="relative z-10">
               <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/resources" element={<ResourcesPage />} />
-            <Route path="/trade" element={<TradePage />} />
-            <Route path="/exchange" element={<ExchangePage />} />
-            <Route path="/report" element={<ReportPage />} />
-            <Route path="/news" element={<NewsPage />} />
-            <Route path="/news/:id" element={<NewsPostPage />} />
+            <Route
+              path="/"
+              element={
+                <MaintenanceGate>
+                  <HomePage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/resources"
+              element={
+                <MaintenanceGate>
+                  <ResourcesPage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/trade"
+              element={
+                <MaintenanceGate>
+                  <TradePage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/exchange"
+              element={
+                <MaintenanceGate>
+                  <ExchangePage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/report"
+              element={
+                <MaintenanceGate>
+                  <ReportPage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/news"
+              element={
+                <MaintenanceGate>
+                  <NewsPage />
+                </MaintenanceGate>
+              }
+            />
+            <Route
+              path="/news/:id"
+              element={
+                <MaintenanceGate>
+                  <NewsPostPage />
+                </MaintenanceGate>
+              }
+            />
             <Route path="/admin/login" element={<AdminLoginPage />} />
             <Route
               path="/admin"
@@ -251,11 +344,33 @@ export function App() {
               }
             />
             <Route
+              path="/admin/rules"
+              element={
+                <RequireAdmin>
+                  <RequirePermission permission="settings.manage">
+                    <AdminShell>
+                      <AdminRulesPage />
+                    </AdminShell>
+                  </RequirePermission>
+                </RequireAdmin>
+              }
+            />
+            <Route
               path="/admin/appearance"
               element={
                 <RequireAdmin>
                   <RequirePermission permission="settings.manage">
                     <AdminAppearancePage />
+                  </RequirePermission>
+                </RequireAdmin>
+              }
+            />
+            <Route
+              path="/admin/maintenance"
+              element={
+                <RequireAdmin>
+                  <RequirePermission permission="settings.manage">
+                    <AdminMaintenancePage />
                   </RequirePermission>
                 </RequireAdmin>
               }

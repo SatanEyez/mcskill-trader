@@ -159,7 +159,49 @@ const HARD_EXCEPTIONS: RegExp[] = [
   /панел[а-яё]*\s+(?:до\s+)?хром/i,
 ];
 
-export function classifyTradeItem(name: string): ItemClassification {
+/**
+ * Подпись к п. 9.11 для интерфейса: люди должны сверяться с правилом сами,
+ * а не полагаться только на автопроверку по названиям.
+ */
+export const RULE_9_11 = {
+  number: '9.11',
+  title: 'Лёгкое нельзя менять на труднодоступное',
+  summary:
+    'Легкодобываемые и неограниченные ресурсы запрещено обменивать на труднодоступные предметы. ' +
+    'Запрет действует независимо от количества, способа обмена и промежуточных сделок — ' +
+    'цепочка из нескольких сделок тоже считается нарушением.',
+  easy:
+    'материя (любая твёрдая и жидкая), ресурсы пасеки (всё что добывают пчёлы любых видов ' +
+    'и из любых пасек), ресурсы полученные из молекулярных ферм, всё что может создать репликатор',
+  hard:
+    'энергия и эндгейм: Любые источники энергии (есть исключения), все крафты на пробужденных ' +
+    'слияниях и выше',
+  exceptions:
+    'примитивный КВГ, любые схемы управления для него и панели до хромированных включительно',
+  scope:
+    'Под правило попадают любые предметы, которые делаются из этих ресурсов, получаются побочно ' +
+    'при их создании или прямо/косвенно к ним относятся.',
+} as const;
+
+export function classifyTradeItem(name: string, tag?: string | null): ItemClassification {
+  // Тег из каталога важнее любых догадок по названию: админ проставил его вручную.
+  if (tag === 'easy') {
+    return { easy: true, hard: false, easyReasons: ['тег каталога'], hardReasons: [] };
+  }
+
+  if (tag === 'derived') {
+    return {
+      easy: true,
+      hard: false,
+      easyReasons: ['производное от лёгкого'],
+      hardReasons: [],
+    };
+  }
+
+  if (tag === 'hard') {
+    return { easy: false, hard: true, easyReasons: [], hardReasons: ['тег каталога'] };
+  }
+
   const easyReasons = EASY_PATTERNS.filter(({ pattern }) => pattern.test(name)).map(
     ({ reason }) => reason,
   );
@@ -216,7 +258,10 @@ function checkPriceBounds(
 export function checkTradeRules(
   result: TradeCalculationResult,
   resources: Resource[],
+  /** Номера включённых правил: выключенные в админке не проверяем. */
+  enabledRules?: Set<string>,
 ): TradeRulesReport {
+  const skip = (rule: string): boolean => enabledRules !== undefined && !enabledRules.has(rule);
   const notices: TradeRuleNotice[] = [];
   const sideA = result.side_a.lines;
   const sideB = result.side_b.lines;
@@ -224,7 +269,7 @@ export function checkTradeRules(
   // 9.6 — цена не должна выходить за минимальную и допустимый потолок.
   const { underpriced, overpriced } = checkPriceBounds([...sideA, ...sideB], resources);
 
-  if (underpriced.length > 0) {
+  if (underpriced.length > 0 && !skip('9.6')) {
     notices.push({
       id: 'price-below-min',
       rule: '9.6',
@@ -237,7 +282,7 @@ export function checkTradeRules(
     });
   }
 
-  if (overpriced.length > 0) {
+  if (overpriced.length > 0 && !skip('9.6')) {
     notices.push({
       id: 'price-above-cap',
       rule: '9.6',
@@ -258,7 +303,7 @@ export function checkTradeRules(
   const sideAEmpty = sideA.length === 0 && result.side_a.coins <= 0;
   const sideBEmpty = sideB.length === 0 && result.side_b.coins <= 0;
 
-  if (sideAEmpty && giveawayB.length > 0) {
+  if (sideAEmpty && giveawayB.length > 0 && !skip('9.7')) {
     notices.push({
       id: 'giveaway-side-b',
       rule: '9.7',
@@ -271,7 +316,7 @@ export function checkTradeRules(
     });
   }
 
-  if (sideBEmpty && giveawayA.length > 0) {
+  if (sideBEmpty && giveawayA.length > 0 && !skip('9.7')) {
     notices.push({
       id: 'giveaway-side-a',
       rule: '9.7',
@@ -286,6 +331,7 @@ export function checkTradeRules(
 
   // 9.10 — неравноценный обмен без подтверждённой доплаты.
   if (
+    !skip('9.10') &&
     (sideA.length > 0 || result.side_a.coins > 0) &&
     (sideB.length > 0 || result.side_b.coins > 0) &&
     Math.abs(result.delta) > 0.005 &&
@@ -307,8 +353,15 @@ export function checkTradeRules(
   }
 
   // 9.11 — нельзя обменивать легкодобываемые ресурсы на труднодоступные.
-  const classifiedA = sideA.map((line) => ({ line, ...classifyTradeItem(line.name) }));
-  const classifiedB = sideB.map((line) => ({ line, ...classifyTradeItem(line.name) }));
+  const tagById = new Map(resources.map((item) => [item.id, item.trade_tag ?? null]));
+  const classifiedA = sideA.map((line) => ({
+    line,
+    ...classifyTradeItem(line.name, tagById.get(line.resource_id)),
+  }));
+  const classifiedB = sideB.map((line) => ({
+    line,
+    ...classifyTradeItem(line.name, tagById.get(line.resource_id)),
+  }));
 
   const easyA = classifiedA.filter((item) => item.easy).map((item) => item.line);
   const hardA = classifiedA.filter((item) => item.hard).map((item) => item.line);
@@ -318,7 +371,7 @@ export function checkTradeRules(
   const easyToHard = easyA.length > 0 && hardB.length > 0;
   const hardToEasy = hardA.length > 0 && easyB.length > 0;
 
-  if (easyToHard || hardToEasy) {
+  if ((easyToHard || hardToEasy) && !skip('9.11')) {
     const easyNames = uniqueNames([...easyA, ...easyB]);
     const hardNames = uniqueNames([...hardA, ...hardB]);
 
