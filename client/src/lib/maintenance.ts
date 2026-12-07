@@ -1,4 +1,4 @@
-import { sanitizeNewsHtml } from './news-html';
+import { sanitizeNewsHtml, stripHtml } from './news-html';
 import type { MaintenanceSection, MaintenanceSettings } from '../types';
 
 /**
@@ -132,11 +132,24 @@ export function maintenanceTitle(maintenance: MaintenanceSettings): string {
   return maintenance.title.trim() || MAINTENANCE_DEFAULT_TITLE;
 }
 
+/**
+ * HTML без видимого текста.
+ *
+ * Пустой редактор отдаёт `<br>` или `<p>&nbsp;</p>` — это не текст, а остаток
+ * разметки. Такой ответ считаем пустым, иначе вместо стандартного сообщения
+ * посетитель увидит пустую строку.
+ */
+export function isBlankHtml(value: string): boolean {
+  const text = stripHtml(value).replace(/\u00a0/g, ' ').trim();
+
+  return text === '';
+}
+
 /** Текст экрана в виде HTML — уже очищенный, как тело новости. */
 export function maintenanceBodyHtml(maintenance: MaintenanceSettings): string {
-  const body = maintenance.body.trim();
+  const body = isBlankHtml(maintenance.body) ? MAINTENANCE_DEFAULT_BODY : maintenance.body;
 
-  return sanitizeNewsHtml(body === '' ? MAINTENANCE_DEFAULT_BODY : body);
+  return sanitizeNewsHtml(body);
 }
 
 /** Дата окончания работ в человеческом виде. */

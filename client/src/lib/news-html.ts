@@ -41,6 +41,18 @@ export function looksLikeHtml(value: string): boolean {
   return /<\/?[a-z][\s\S]*>/i.test(value);
 }
 
+/**
+ * Есть ли в тексте HTML-сущности (`&nbsp;`, `&amp;`, `&#160;`).
+ *
+ * Браузер пишет неразрывный пробел как `&nbsp;`, поэтому текст без единого
+ * тега всё равно может быть уже экранированным. Если прогнать его через
+ * `plainTextToHtml`, амперсанд экранируется второй раз и в поле появляется
+ * литерал «&nbsp;» — а на каждом следующем символе «&amp;» растёт снова.
+ */
+export function hasHtmlEntities(value: string): boolean {
+  return /&(?:[a-z][a-z0-9]{1,10}|#\d{1,7}|#x[0-9a-f]{1,6});/i.test(value);
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -88,7 +100,7 @@ function filterStyle(style: string): string {
  * Скрипты и вставки удаляются целиком, чужие теги разворачиваются в текст.
  */
 export function sanitizeNewsHtml(value: string): string {
-  if (!looksLikeHtml(value)) return plainTextToHtml(value);
+  if (!looksLikeHtml(value) && !hasHtmlEntities(value)) return plainTextToHtml(value);
 
   const doc = new DOMParser().parseFromString(value, 'text/html');
 

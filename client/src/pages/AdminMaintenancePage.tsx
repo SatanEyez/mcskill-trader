@@ -22,6 +22,7 @@ import {
   MAINTENANCE_DEFAULT_TITLE,
   MAINTENANCE_SECTION_LIST,
   formatMaintenanceUntil,
+  isBlankHtml,
   maintenanceBodyHtml,
   maintenanceTitle,
   toDateTimeLocal,
@@ -78,10 +79,11 @@ export function AdminMaintenancePage() {
   async function persist(next: MaintenanceSettings, message: string) {
     setSaving(true);
     try {
-      await updateSettings({
-        maintenance: { ...next, body: sanitizeNewsHtml(next.body).trim() },
-      });
-      setDraft(next);
+      // Пустая разметка редактора (`<br>`) в базе не нужна — храним пустую строку.
+      const body = isBlankHtml(next.body) ? '' : sanitizeNewsHtml(next.body);
+
+      await updateSettings({ maintenance: { ...next, body } });
+      setDraft({ ...next, body });
       setDirty(false);
       notify(message, 'success');
     } catch (cause) {

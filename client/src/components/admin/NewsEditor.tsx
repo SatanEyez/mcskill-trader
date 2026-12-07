@@ -1,7 +1,15 @@
 import { useEffect, useRef, type ClipboardEvent } from 'react';
 import { Bold, Eraser, Italic, Underline } from 'lucide-react';
 import clsx from 'clsx';
-import { looksLikeHtml, plainTextToHtml } from '../../lib/news-html';
+import { hasHtmlEntities, looksLikeHtml, plainTextToHtml } from '../../lib/news-html';
+
+/** Значение из редактора или простой текст → HTML для `innerHTML`. */
+function toEditorHtml(value: string): string {
+  if (value === '') return '';
+
+  // Текст с сущностями уже экранирован браузером — второй раз нельзя.
+  return looksLikeHtml(value) || hasHtmlEntities(value) ? value : plainTextToHtml(value);
+}
 
 /** Шрифты, которые можно применить к выделенному тексту новости. */
 const FONTS = [
@@ -31,14 +39,22 @@ interface NewsEditorProps {
 export function NewsEditor({ id, value, onChange, placeholder }: NewsEditorProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
+  /** Последний HTML, который редактор отдал наружу сам. */
+  const lastEmitted = useRef<string | null>(null);
 
   // Внешнее значение (открыли другую новость) — перерисовываем содержимое.
+  // Свою же правку не переписываем: браузер уже применил ввод, а повторная
+  // запись innerHTML экранирует сущности и текст «размножается» на пробелах.
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
+    if (value === lastEmitted.current) return;
 
-    const html = looksLikeHtml(value) ? value : plainTextToHtml(value);
-    if (editor.innerHTML !== html) editor.innerHTML = html;
+    const html = toEditorHtml(value);
+    if (editor.innerHTML === html) return;
+
+    editor.innerHTML = html;
+    lastEmitted.current = html;
   }, [value]);
 
   const saveSelection = () => {
@@ -66,7 +82,9 @@ export function NewsEditor({ id, value, onChange, placeholder }: NewsEditorProps
   };
 
   const emitChange = () => {
-    onChange(editorRef.current?.innerHTML ?? '');
+    const html = editorRef.current?.innerHTML ?? '';
+    lastEmitted.current = html;
+    onChange(html);
   };
 
   const run = (command: string, argument?: string) => {
