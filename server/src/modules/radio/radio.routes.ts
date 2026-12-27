@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, createWriteStream, existsSync, renameSync, rmSync, statSync } from 'node:fs';
+import { createServer, connect, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -18,6 +19,12 @@ import { logger } from '../../utils/logger.js';
  * Адрес намеренно неочевидный: `/r/<RADIO_KEY>/stream.mp3?u=<aacp>&b=<битрейт>`.
  * Наружу он не светится: на сайте mcskilltrader.xo.je в админке есть конвертер,
  * который выдаёт короткую ссылку `/radio/<token>.css` с редиректом сюда.
+ *
+ * Важная деталь: статический ffmpeg (сборка John Van Sickle) слинкован со
+ * статической glibc, а у неё не работает DNS — на имени хоста процесс падает
+ * с SIGSEGV (проверено на Render). Поэтому ffmpeg ходит в сеть через крошечный
+ * локальный CONNECT-прокси на Node: имена резолвит Node, а TLS остаётся
+ * сквозным между ffmpeg и радиостанцией.
  */
 
 const RADIO_KEY = 'tQfPDOZwa1aXMZotEI0X';
@@ -90,6 +97,114 @@ function parseUpstream(raw: string | undefined): string | null {
 
 function parseBitrate(value: string | undefined): string {
   return value && (BITRATES as readonly string[]).includes(value) ? value : DEFAULT_BITRATE;
+}
+
+/** Разрешён ли хост для прокси-туннеля (тот же список, что и у потока). */
+function isAllowedHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  return ALLOWED_HOSTS.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`));
+}
+
+let tunnelServer: Server | null = null;
+let tunnelPort = 0;
+
+/**
+ * Локальный HTTP-прокси для ffmpeg: принимает CONNECT host:port (https) и
+ * absolute-form GET (http), а соединение открывает сам Node — он умеет DNS.
+ * Слушает только 127.0.0.1 на случайном порту.
+ */
+function ensureTunnel(): Promise<number> {
+  if (tunnelServer && tunnelPort > 0) return Promise.resolve(tunnelPort);
+
+  return new Promise((resolve, reject) => {
+    const server = createServer((client: Socket) => {
+      client.on('error', () => {
+        // ffmpeg закрыл соединение — это нормально
+      });
+
+      client.once('data', (chunk: Buffer) => {
+        const text = chunk.toString('latin1');
+        const lineEnd = text.indexOf('\r\n');
+        const firstLine = lineEnd >= 0 ? text.slice(0, lineEnd) : text;
+
+        const connectMatch = /^CONNECT\s+(\S+):(\d+)\s+HTTP\/1\.[01]$/i.exec(firstLine);
+        if (connectMatch) {
+          const host = connectMatch[1] ?? '';
+          const port = Number(connectMatch[2]);
+          if (!isAllowedHost(host)) {
+            client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+            return;
+          }
+
+          const upstream = connect({ host, port }, () => {
+            client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on('error', () => {
+            try {
+              client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+            } catch {
+              // соединение уже закрыто
+            }
+          });
+          return;
+        }
+
+        // Обычный http://-поток: ffmpeg шлёт "GET http://host/path HTTP/1.1".
+        const absoluteMatch = /^(GET|HEAD)\s+http:\/\/([^/\s]+)(\/\S*)?\s+HTTP\/1\.[01]$/i.exec(firstLine);
+        if (absoluteMatch) {
+          const method = absoluteMatch[1] ?? 'GET';
+          const hostPort = absoluteMatch[2] ?? '';
+          const pathPart = absoluteMatch[3] ?? '/';
+          const colon = hostPort.lastIndexOf(':');
+          const host = colon >= 0 ? hostPort.slice(0, colon) : hostPort;
+          const port = colon >= 0 ? Number(hostPort.slice(colon + 1)) : 80;
+          if (!isAllowedHost(host)) {
+            client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+            return;
+          }
+
+          const upstream = connect({ host, port }, () => {
+            const rest = chunk.subarray(Buffer.byteLength(firstLine, 'latin1') + 2);
+            upstream.write(`${method} ${pathPart} HTTP/1.1\r\n`);
+            upstream.write(rest);
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on('error', () => {
+            try {
+              client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+            } catch {
+              // соединение уже закрыто
+            }
+          });
+          return;
+        }
+
+        client.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      });
+    });
+
+    server.on('error', (error) => {
+      tunnelServer = null;
+      tunnelPort = 0;
+      reject(error);
+    });
+
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        reject(new Error('не удалось определить порт прокси'));
+        return;
+      }
+      tunnelServer = server;
+      tunnelPort = address.port;
+      server.unref();
+      logger.info(`[radio] локальный прокси для ffmpeg: 127.0.0.1:${tunnelPort}`);
+      resolve(tunnelPort);
+    });
+  });
 }
 
 async function downloadFfmpeg(): Promise<string> {
@@ -247,13 +362,16 @@ function detachClient(station: Station, res: Response): void {
   }
 }
 
-function launchFfmpeg(station: Station, binary: string): void {
+function launchFfmpeg(station: Station, binary: string, proxyPort: number): void {
   if (station.removed || station.proc) return;
 
   const args = [
     '-hide_banner',
     '-loglevel',
     'error',
+    // Имена хостов резолвит Node (см. ensureTunnel): у статического ffmpeg DNS не работает.
+    '-http_proxy',
+    `http://127.0.0.1:${proxyPort}`,
     '-reconnect',
     '1',
     '-reconnect_streamed',
@@ -415,14 +533,14 @@ function ensureRunning(station: Station): void {
     station.stopTimer = null;
   }
 
-  resolveFfmpeg()
-    .then((binary) => {
+  Promise.all([resolveFfmpeg(), ensureTunnel()])
+    .then(([binary, proxyPort]) => {
       if (station.removed) return;
       if (station.clients.size === 0 && station.waiting.size === 0) {
         scheduleStop(station);
         return;
       }
-      launchFfmpeg(station, binary);
+      launchFfmpeg(station, binary, proxyPort);
     })
     .catch((error: unknown) => {
       if (!station.removed) failWaiting(station, error);
@@ -509,7 +627,7 @@ radioRouter.get('/:key/status', (req, res) => {
     return;
   }
 
-  res.json({
+  const base = {
     ok: true,
     stations: [...stations.values()].map((station) => ({
       bitrate: station.bitrate,
@@ -521,5 +639,39 @@ radioRouter.get('/:key/status', (req, res) => {
       lastError: station.lastError || null,
       uptimeMs: station.launchedAt > 0 ? Date.now() - station.launchedAt : 0,
     })),
-  });
+  };
+
+  // ?probe=version — проверить, что скачанный ffmpeg вообще запускается.
+  if (queryString(req.query.probe) === 'version') {
+    void resolveFfmpeg()
+      .then(
+        (binary) =>
+          new Promise<{ code: number | null; signal: string | null; out: string }>((resolveProbe) => {
+            const proc = spawn(binary, ['-version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+            let out = '';
+            proc.stdout?.on('data', (chunk: Buffer) => {
+              out = `${out}${chunk.toString('utf8')}`.slice(0, 400);
+            });
+            proc.stderr?.on('data', (chunk: Buffer) => {
+              out = `${out}${chunk.toString('utf8')}`.slice(0, 400);
+            });
+            const timer = setTimeout(() => proc.kill('SIGKILL'), 10_000);
+            proc.on('error', (error) => {
+              clearTimeout(timer);
+              resolveProbe({ code: -1, signal: null, out: error.message });
+            });
+            proc.on('exit', (code, signal) => {
+              clearTimeout(timer);
+              resolveProbe({ code, signal, out });
+            });
+          }),
+      )
+      .then((probe) => res.json({ ...base, probe }))
+      .catch((error: unknown) =>
+        res.json({ ...base, probe: { error: error instanceof Error ? error.message : String(error) } }),
+      );
+    return;
+  }
+
+  res.json(base);
 });
