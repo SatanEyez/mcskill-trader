@@ -124,6 +124,12 @@ interface PlaylistState {
   sinceJingle: number;
   /** Кнопка «внезапный sample»: сыграть джингл прямо сейчас. */
   forceJingle: boolean;
+  /** Настройки рекламного семпла из манифеста (null — рекламы нет). */
+  ad: JingleConfig | null;
+  /** Сколько песен сыграно с последней рекламы. */
+  sinceAd: number;
+  /** Кнопка «реклама»: сыграть рекламный семпл прямо сейчас. */
+  forceAd: boolean;
   /** Срочный переход (переключение трека или sample): кроссфейд сразу, не дожидаясь конца трека. */
   urgent: boolean;
   /** Текущий играющий трек (декодер PCM). */
@@ -999,6 +1005,7 @@ interface PlaylistManifest {
   tracks: PlaylistTrack[];
   live: { seq: number; track: string | null } | null;
   jingle: JingleConfig | null;
+  ad: JingleConfig | null;
 }
 
 async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
@@ -1015,6 +1022,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
     tracks?: PlaylistTrack[];
     live?: { seq?: number; track?: string | null };
     jingle?: { every?: number; url?: string; duration?: number };
+    ad?: { every?: number; url?: string; duration?: number };
   };
   const tracks = Array.isArray(data.tracks)
     ? data.tracks.filter(
@@ -1036,16 +1044,16 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
       }
     : null;
 
-  const jingle =
-    data.jingle && typeof data.jingle.url === 'string' && data.jingle.url !== ''
+  const clipConfig = (raw: { every?: number; url?: string; duration?: number } | undefined): JingleConfig | null =>
+    raw && typeof raw.url === 'string' && raw.url !== ''
       ? {
-          every: Number(data.jingle.every) || 0,
-          url: data.jingle.url,
-          duration: Number(data.jingle.duration) || 0,
+          every: Number(raw.every) || 0,
+          url: raw.url,
+          duration: Number(raw.duration) || 0,
         }
       : null;
 
-  return { tracks, live, jingle };
+  return { tracks, live, jingle: clipConfig(data.jingle), ad: clipConfig(data.ad) };
 }
 
 async function resolvePlaylistTrackUrl(track: PlaylistTrack): Promise<string | null> {
@@ -1379,18 +1387,28 @@ function stopDecoder(decoder: PcmDecoder): void {
 /** Выбирает следующий трек: «внезапный sample», ручное переключение, джингл или очередь. */
 function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
   const jingle = state.jingle;
-  const makeJingle = (): PlaylistTrack => ({
-    id: 'jingle',
-    title: 'Джингл WARP S Radio',
-    source: 'jingle',
-    url: jingle?.url ?? '',
-    duration: jingle?.duration ?? 0,
-  });
+  const ad = state.ad;
+  const makeClip = (kind: 'jingle' | 'ad'): PlaylistTrack => {
+    const config = kind === 'jingle' ? jingle : ad;
+    return {
+      id: kind,
+      title: kind === 'jingle' ? 'Джингл WARP S Radio' : 'Реклама WARP S Radio',
+      source: kind,
+      url: config?.url ?? '',
+      duration: config?.duration ?? 0,
+    };
+  };
 
+  // Ручные кнопки «Sample» / «Реклама» — играют семпл сразу.
   if (state.forceJingle && jingle !== null) {
     state.forceJingle = false;
     state.sinceJingle = 0;
-    return makeJingle();
+    return makeClip('jingle');
+  }
+  if (state.forceAd && ad !== null) {
+    state.forceAd = false;
+    state.sinceAd = 0;
+    return makeClip('ad');
   }
 
   if (state.jump) {
@@ -1399,23 +1417,39 @@ function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
     const found = state.tracks.findIndex((item) => item.id === target);
     if (found >= 0) {
       state.index = (found + 1) % state.tracks.length;
-      // Ручное переключение через пульт: джингл на этом стыке не играет.
-      // Счётчик начинаем заново с этого трека — джингл появится только после
-      // того, как он и следующий трек доиграют до конца сами (авто-смена).
+      // Ручное переключение через пульт: ни джингл, ни реклама на этом стыке
+      // не играют. Счётчики начинаются заново с этого трека — клипы появятся
+      // только после того, как треки доиграют до конца сами (авто-смена).
       state.sinceJingle = 1;
+      state.sinceAd = 1;
       return state.tracks[found] ?? null;
     }
   }
 
-  if (jingle !== null && jingle.every > 0 && state.sinceJingle >= jingle.every && state.tracks.length > 0) {
+  // Авто-переход по окончании трека: джингл раз в 4 трека, реклама раз в 7.
+  // Одновременно они не играют: если оба «созрели» к одному стыку, сначала
+  // идёт джингл, а реклама сдвигается на следующий стык (через один трек).
+  const jingleDue = jingle !== null && jingle.every > 0 && state.sinceJingle >= jingle.every;
+  const adDue = ad !== null && ad.every > 0 && state.sinceAd >= ad.every;
+  if (jingleDue && adDue) {
     state.sinceJingle = 0;
-    return makeJingle();
+    state.sinceAd = Math.max(0, (ad?.every ?? 0) - 1);
+    return makeClip('jingle');
+  }
+  if (jingleDue) {
+    state.sinceJingle = 0;
+    return makeClip('jingle');
+  }
+  if (adDue) {
+    state.sinceAd = 0;
+    return makeClip('ad');
   }
 
   if (state.tracks.length === 0) return null;
   const track = state.tracks[state.index % state.tracks.length] ?? null;
   state.index = (state.index + 1) % state.tracks.length;
   state.sinceJingle += 1;
+  state.sinceAd += 1;
   return track;
 }
 
@@ -1617,6 +1651,7 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
       const manifest = await fetchPlaylistManifest(state.token);
       state.tracks = manifest.tracks;
       state.jingle = manifest.jingle;
+      state.ad = manifest.ad;
       state.fetchedAt = Date.now();
       // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
       if (manifest.live && manifest.live.seq > state.liveSeq) {
@@ -1637,16 +1672,17 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
   // Запоминаем, было ли это ручное переключение: если такой трек не запустится
   // (DRM/запрет SoundCloud), не подменяем его следующим по очереди, а сообщаем
   // об ошибке и оставляем эфир на текущем треке.
-  const manualJump = state.jump !== null || state.forceJingle;
+  const manualJump = state.jump !== null || state.forceJingle || state.forceAd;
   const indexBefore = state.index;
   const sinceBefore = state.sinceJingle;
+  const sinceAdBefore = state.sinceAd;
 
   const track = pickNextTrack(state);
   if (!track) return;
 
   try {
     const decoder = await startDecoder(station, binary, track);
-    if (station.removed || state.jump || state.forceJingle || state.next) {
+    if (station.removed || state.jump || state.forceJingle || state.forceAd || state.next) {
       stopDecoder(decoder);
       return;
     }
@@ -1657,6 +1693,7 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
       // Откатываем очередь и снимаем срочность — текущий трек продолжает играть.
       state.index = indexBefore;
       state.sinceJingle = sinceBefore;
+      state.sinceAd = sinceAdBefore;
       state.urgent = false;
       station.lastError = `Трек «${track.title ?? '?'}» не воспроизвести: ${message}`;
       logger.warn(`[radio] плейлист: ${station.lastError}`);
@@ -1814,8 +1851,8 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     // Держим энкодер живым (если упал — поднимаем заново).
     if (!state.encoder) ensureEncoder(station, binary);
 
-    // Админ переключил трек / нажал «sample»: выбрасываем заготовку и готовим новое.
-    if ((state.jump || state.forceJingle) && state.next) {
+    // Админ переключил трек / нажал «sample» / «реклама»: выбрасываем заготовку и готовим новое.
+    if ((state.jump || state.forceJingle || state.forceAd) && state.next) {
       stopDecoder(state.next);
       state.next = null;
     }
@@ -1857,7 +1894,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     }
 
     const cur = state.current;
-    const urgent = state.urgent || state.jump !== null || state.forceJingle;
+    const urgent = state.urgent || state.jump !== null || state.forceJingle || state.forceAd;
 
     // Пора начинать кроссфейд? Обычный — только когда декодер текущего трека
     // уже дочитал его до конца (осталось ≤ 2.5 с в буфере); срочный (переключение
@@ -1865,7 +1902,8 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     if (!state.xfade && state.next) {
       const next = state.next;
       const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.5;
-      const touchesJingle = cur.track.source === 'jingle' || next.track.source === 'jingle';
+      const isClip = (source?: string): boolean => source === 'jingle' || source === 'ad';
+      const touchesJingle = isClip(cur.track.source) || isClip(next.track.source);
       const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : XFADE_BYTES;
       const nearEnd = cur.ended && cur.queue.available <= normalXfade;
       if (nextReady && (urgent || nearEnd)) {
@@ -2015,6 +2053,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const track = (queryString(req.query.track) ?? '').trim();
   const seq = Number(queryString(req.query.seq) ?? 0) || 0;
   const sample = queryString(req.query.sample) === '1';
+  const adParam = queryString(req.query.ad) === '1';
   const pauseParam = queryString(req.query.pause);
   const volumeParam = queryString(req.query.volume);
   const eqParam = queryString(req.query.eq);
@@ -2064,6 +2103,12 @@ function handlePlaylistControl(req: Request, res: Response): void {
     if (sample) {
       // Внезапный sample: джингл играет сразу, после него — следующий трек.
       state.forceJingle = true;
+      state.urgent = true;
+      continue;
+    }
+    if (adParam) {
+      // Внезапная реклама: рекламный семпл играет сразу, после него — следующий трек.
+      state.forceAd = true;
       state.urgent = true;
       continue;
     }
@@ -2121,6 +2166,9 @@ function handlePlaylistStream(req: Request, res: Response): void {
     jingle: null,
     sinceJingle: 0,
     forceJingle: false,
+    ad: null,
+    sinceAd: 0,
+    forceAd: false,
     urgent: false,
     current: null,
     next: null,
@@ -2199,6 +2247,7 @@ radioRouter.get('/:key/status', (req, res) => {
             position: Math.round((station.playlist.trackPlayedBytes / PCM_FRAME_BYTES) * 10) / 10,
             duration: station.playlist.currentDuration,
             sinceJingle: station.playlist.sinceJingle,
+            sinceAd: station.playlist.sinceAd,
           }
         : null,
     })),
