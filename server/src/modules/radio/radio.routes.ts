@@ -45,6 +45,14 @@ const MAX_START_FAILURES = 3;
 const SLOW_CLIENT_LIMIT = 1_500_000;
 const START_TIMEOUT_MS = 20_000;
 
+/** Манифест плейлиста отдаёт PHP-сайт по пути .css (без JS-челленджа InfinityFree). */
+const PLAYLIST_MANIFEST_BASE = 'https://mcskilltrader.xo.je/radio/';
+const MANIFEST_TTL_MS = 60_000;
+const MANIFEST_TIMEOUT_MS = 12_000;
+const TRACK_CONNECT_TIMEOUT_MS = 20_000;
+const TRACK_FAIL_DELAY_MS = 400;
+const TRACK_UA = 'Mozilla/5.0 (McSkillTrader Radio Bridge)';
+
 interface Station {
   key: string;
   upstream: string;
@@ -64,6 +72,23 @@ interface Station {
   restartTimer: NodeJS.Timeout | null;
   startTimer: NodeJS.Timeout | null;
   removed: boolean;
+  /** Режим плейлист-станции: треки идут по очереди и по кругу (null — обычный AAC-поток). */
+  playlist: PlaylistState | null;
+}
+
+interface PlaylistTrack {
+  title?: string;
+  source?: string;
+  url?: string;
+  deezerId?: string;
+}
+
+interface PlaylistState {
+  token: string;
+  tracks: PlaylistTrack[];
+  index: number;
+  fetchedAt: number;
+  running: boolean;
 }
 
 const stations = new Map<string, Station>();
@@ -568,7 +593,12 @@ function ensureRunning(station: Station): void {
     });
 }
 
-function getStation(key: string, upstream: string, bitrate: string): Station {
+function getStation(
+  key: string,
+  upstream: string,
+  bitrate: string,
+  playlist: PlaylistState | null = null,
+): Station {
   const existing = stations.get(key);
   if (existing) return existing;
 
@@ -588,6 +618,7 @@ function getStation(key: string, upstream: string, bitrate: string): Station {
     restartTimer: null,
     startTimer: null,
     removed: false,
+    playlist,
   };
 
   stations.set(key, station);
@@ -636,10 +667,312 @@ function handleStream(req: Request, res: Response): void {
   ensureRunning(station);
 }
 
+// ── Плейлист-станции: треки по очереди и по кругу одним MP3-потоком ──────
+//
+// В отличие от AAC-потока станции, плейлист — это последовательность файлов.
+// Мост сам скачивает каждый трек (Node умеет DNS и ходит по редиректам),
+// отдаёт байты на stdin ffmpeg, а готовые MP3-кадры льёт слушателям. Когда
+// трек закончился, запускается следующий; после последнего — снова первый.
+// Все треки перекодируются в 44.1 кГц / стерео / один битрейт, поэтому кадры
+// стыкуются без разрывов, а мод (JLayer) слышит непрерывный эфир.
+
+async function fetchPlaylistManifest(token: string): Promise<PlaylistTrack[]> {
+  const url = `${PLAYLIST_MANIFEST_BASE}${encodeURIComponent(token)}.css?format=json`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    throw new Error(`манифест плейлиста: HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as { tracks?: PlaylistTrack[] };
+  const tracks = Array.isArray(data.tracks)
+    ? data.tracks.filter(
+        (track) =>
+          track !== null &&
+          typeof track === 'object' &&
+          (typeof track.url === 'string' || typeof track.deezerId === 'string'),
+      )
+    : [];
+
+  if (tracks.length === 0) {
+    throw new Error('в плейлисте нет полных треков');
+  }
+
+  return tracks;
+}
+
+async function resolvePlaylistTrackUrl(track: PlaylistTrack): Promise<string | null> {
+  if (typeof track.url === 'string' && track.url !== '') return track.url;
+
+  if (track.source === 'deezer' && typeof track.deezerId === 'string') {
+    const response = await fetch(
+      `https://api.deezer.com/track/${encodeURIComponent(track.deezerId)}`,
+      { headers: { Accept: 'application/json', 'User-Agent': TRACK_UA }, signal: AbortSignal.timeout(8_000) },
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as { preview?: string };
+    return typeof data.preview === 'string' && data.preview !== '' ? data.preview : null;
+  }
+
+  return null;
+}
+
+function broadcastPlaylistChunk(station: Station, chunk: Buffer): void {
+  if (chunk.length === 0 || station.removed) return;
+
+  if (station.startTimer) {
+    clearTimeout(station.startTimer);
+    station.startTimer = null;
+  }
+
+  if (!station.started) {
+    station.started = true;
+    station.lastError = '';
+    for (const waiting of station.waiting) {
+      station.clients.add(waiting);
+      writeStreamHead(waiting, station.bitrate);
+    }
+    station.waiting.clear();
+    logger.info(`[radio] плейлист-поток пошёл: ${station.bitrate}k (${station.upstream})`);
+  }
+
+  station.frames += 1;
+
+  for (const client of station.clients) {
+    if (client.destroyed || client.writableEnded) {
+      station.clients.delete(client);
+      continue;
+    }
+    if (client.writableLength > SLOW_CLIENT_LIMIT) {
+      station.clients.delete(client);
+      client.destroy();
+      continue;
+    }
+    client.write(chunk);
+  }
+}
+
+/** Проигрывает один трек плейлиста через ffmpeg (вход — pipe:0, выход — MP3-кадры). */
+async function playPlaylistTrack(station: Station, binary: string, track: PlaylistTrack): Promise<boolean> {
+  const label = track.title ?? '?';
+  const url = await resolvePlaylistTrackUrl(track).catch(() => null);
+  if (url === null) {
+    station.lastError = `трек «${label}»: не удалось получить ссылку`;
+    logger.warn(`[radio] ${station.lastError}`);
+    return false;
+  }
+
+  const controller = new AbortController();
+  const connectTimer = setTimeout(() => controller.abort(), TRACK_CONNECT_TIMEOUT_MS);
+
+  let response: Awaited<ReturnType<typeof fetch>>;
+  try {
+    response = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': TRACK_UA }, signal: controller.signal });
+  } catch (error) {
+    clearTimeout(connectTimer);
+    station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
+    logger.warn(`[radio] ${station.lastError}`);
+    return false;
+  }
+  clearTimeout(connectTimer);
+
+  if (!response.ok || !response.body) {
+    controller.abort();
+    station.lastError = `трек «${label}»: HTTP ${response.status}`;
+    logger.warn(`[radio] ${station.lastError}`);
+    return false;
+  }
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    // Вход через stdin: ffmpeg не ходит в сеть, поэтому прокси и DNS ему не нужны.
+    '-i',
+    'pipe:0',
+    '-vn',
+    '-ac',
+    '2',
+    '-ar',
+    '44100',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    `${station.bitrate}k`,
+    '-id3v2_version',
+    '0',
+    '-write_xing',
+    '0',
+    '-flush_packets',
+    '1',
+    '-f',
+    'mp3',
+    'pipe:1',
+  ];
+
+  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'})`);
+
+  const proc = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  station.proc = proc;
+  station.launchedAt = Date.now();
+
+  let stderrTail = '';
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-400);
+  });
+  proc.stdin?.on('error', () => {
+    // ffmpeg закрыл вход раньше конца трека — не страшно
+  });
+
+  let produced = false;
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    produced = true;
+    broadcastPlaylistChunk(station, chunk);
+  });
+
+  const startTimer = setTimeout(() => {
+    if (!produced) proc.kill('SIGKILL');
+  }, START_TIMEOUT_MS);
+  startTimer.unref?.();
+
+  const source = Readable.fromWeb(
+    response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+  );
+  source.on('error', () => {
+    try {
+      proc.stdin?.end();
+    } catch {
+      // вход уже закрыт
+    }
+  });
+  source.pipe(proc.stdin as NodeJS.WritableStream);
+
+  await new Promise<void>((resolve) => {
+    proc.on('error', () => resolve());
+    proc.on('exit', () => {
+      clearTimeout(startTimer);
+      if (station.proc === proc) station.proc = null;
+      controller.abort();
+      try {
+        source.destroy();
+      } catch {
+        // поток уже закрыт
+      }
+      const tail = stderrTail.trim();
+      if (tail) {
+        station.lastError = tail;
+        logger.warn(`[radio] плейлист, трек «${label}»: ${tail}`);
+      }
+      resolve();
+    });
+  });
+
+  return produced;
+}
+
+async function runPlaylistStation(station: Station): Promise<void> {
+  const state = station.playlist;
+  if (!state || state.running || station.removed) return;
+  state.running = true;
+
+  try {
+    const binary = await resolveFfmpeg();
+
+    while (!station.removed) {
+      if (station.clients.size === 0 && station.waiting.size === 0) break;
+
+      if (state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS) {
+        try {
+          state.tracks = await fetchPlaylistManifest(state.token);
+          state.fetchedAt = Date.now();
+          if (state.index >= state.tracks.length) state.index = 0;
+        } catch (error) {
+          if (state.tracks.length === 0) throw error;
+          // Манифест временно недоступен — доигрываем тем, что уже загрузили.
+          state.fetchedAt = Date.now();
+        }
+      }
+
+      const track = state.tracks[state.index % state.tracks.length];
+      state.index = (state.index + 1) % state.tracks.length;
+      if (!track) continue;
+
+      const played = await playPlaylistTrack(station, binary, track);
+      if (station.removed) break;
+      if (station.clients.size === 0 && station.waiting.size === 0) break;
+      if (!played) await new Promise((resolve) => setTimeout(resolve, TRACK_FAIL_DELAY_MS));
+    }
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    station.lastError = text;
+    logger.error('[radio] плейлист-станция недоступна:', text);
+    if (!station.removed && station.waiting.size > 0) {
+      failWaiting(station, error);
+    }
+  } finally {
+    state.running = false;
+    if (!station.removed && station.clients.size === 0 && station.waiting.size === 0) {
+      scheduleStop(station);
+    }
+  }
+}
+
+function handlePlaylistStream(req: Request, res: Response): void {
+  const key = String(req.params.key ?? '');
+  if (key !== RADIO_KEY) {
+    sendText(res, 404, 'Not found');
+    return;
+  }
+
+  const token = queryString(req.query.t) ?? '';
+  if (!/^[A-Za-z0-9_.\-]{20,300}$/.test(token)) {
+    sendText(res, 400, 'Unsupported playlist');
+    return;
+  }
+
+  const bitrate = parseBitrate(queryString(req.query.b));
+
+  if (req.method === 'HEAD') {
+    writeStreamHead(res, bitrate);
+    res.end();
+    return;
+  }
+
+  const stationKey = `playlist|${bitrate}|${token}`;
+  const station = getStation(stationKey, `playlist:${token.slice(0, 16)}…`, bitrate, {
+    token,
+    tracks: [],
+    index: 0,
+    fetchedAt: 0,
+    running: false,
+  });
+
+  if (station.stopTimer) {
+    clearTimeout(station.stopTimer);
+    station.stopTimer = null;
+  }
+
+  res.on('close', () => detachClient(station, res));
+  res.on('error', () => detachClient(station, res));
+
+  if (station.started) {
+    station.clients.add(res);
+    writeStreamHead(res, bitrate);
+  } else {
+    station.waiting.add(res);
+  }
+
+  void runPlaylistStation(station);
+}
+
 export const radioRouter = Router();
 
 radioRouter.get('/:key/stream.mp3', handleStream);
 radioRouter.head('/:key/stream.mp3', handleStream);
+radioRouter.get('/:key/playlist.mp3', handlePlaylistStream);
+radioRouter.head('/:key/playlist.mp3', handlePlaylistStream);
 
 /** Диагностика для отладки: сколько станций и слушателей сейчас активно. */
 radioRouter.get('/:key/status', (req, res) => {
@@ -659,6 +992,13 @@ radioRouter.get('/:key/status', (req, res) => {
       frames: station.frames,
       lastError: station.lastError || null,
       uptimeMs: station.launchedAt > 0 ? Date.now() - station.launchedAt : 0,
+      playlist: station.playlist
+        ? {
+            tracks: station.playlist.tracks.length,
+            index: station.playlist.index,
+            running: station.playlist.running,
+          }
+        : null,
     })),
   };
 
