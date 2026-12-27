@@ -171,16 +171,26 @@ function isAllowedHost(host: string): boolean {
   return ALLOWED_HOSTS.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`));
 }
 
+interface HlsPlaylist {
+  initUrl: string | null;
+  segments: string[];
+  /** fMP4 (init.mp4 + .m4s) — тогда ffmpeg нужен -f mp4; иначе (mp3/adts) — автоопределение. */
+  isFmp4: boolean;
+}
+
 /**
- * SoundCloud-треки приходят как HLS (fMP4: init.mp4 + сегменты .m4s).
- * ffmpeg с HLS-демультиплексором стартует несколько секунд, поэтому качаем
- * плейлист и сегменты сами (Node умеет DNS и keep-alive) и подаём fMP4 на
- * stdin ffmpeg — первые MP3-кадры идут почти сразу.
+ * SoundCloud-треки приходят как HLS. ffmpeg с HLS-демультиплексором стартует
+ * несколько секунд, поэтому m3u8 и сегменты качаем сами (Node умеет DNS и
+ * keep-alive) и подаём ffmpeg на stdin — первые MP3-кадры идут почти сразу.
  */
-async function pipeHlsToStdin(hlsUrl: string, stdin: NodeJS.WritableStream, signal: AbortSignal): Promise<void> {
-  const m3u8Res = await fetch(hlsUrl, { headers: { 'User-Agent': TRACK_UA }, signal });
-  if (!m3u8Res.ok) throw new Error(`hls m3u8 HTTP ${m3u8Res.status}`);
-  const text = await m3u8Res.text();
+async function loadHlsPlaylist(hlsUrl: string, signal: AbortSignal): Promise<HlsPlaylist> {
+  const res = await fetch(hlsUrl, { headers: { 'User-Agent': TRACK_UA }, signal });
+  if (!res.ok) {
+    const error = new Error(`hls m3u8 HTTP ${res.status}`) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+  const text = await res.text();
 
   let initUrl: string | null = null;
   const segments: string[] = [];
@@ -197,6 +207,11 @@ async function pipeHlsToStdin(hlsUrl: string, stdin: NodeJS.WritableStream, sign
   }
   if (segments.length === 0) throw new Error('hls: в плейлисте нет сегментов');
 
+  return { initUrl, segments, isFmp4: initUrl !== null };
+}
+
+/** Пишет init-сегмент и сегменты в stdin ffmpeg по мере чтения. */
+async function pipeHlsPlaylist(playlist: HlsPlaylist, stdin: NodeJS.WritableStream, signal: AbortSignal): Promise<void> {
   const writeUrl = async (url: string): Promise<void> => {
     const res = await fetch(url, { headers: { 'User-Agent': TRACK_UA }, signal });
     if (!res.ok || !res.body) throw new Error(`hls сегмент HTTP ${res.status}`);
@@ -215,8 +230,8 @@ async function pipeHlsToStdin(hlsUrl: string, stdin: NodeJS.WritableStream, sign
   };
 
   try {
-    if (initUrl !== null) await writeUrl(initUrl);
-    for (const segment of segments) {
+    if (playlist.initUrl !== null) await writeUrl(playlist.initUrl);
+    for (const segment of playlist.segments) {
       if (signal.aborted) break;
       await writeUrl(segment);
     }
@@ -227,6 +242,23 @@ async function pipeHlsToStdin(hlsUrl: string, stdin: NodeJS.WritableStream, sign
       // stdin уже закрыт
     }
   }
+}
+
+/** Ссылка-резолвер SoundCloud (?format=json) → {url, hls}; fresh — мимо кеша сайта. */
+async function fetchSoundCloudMeta(url: string, fresh: boolean): Promise<{ url: string; hls: boolean }> {
+  const target = fresh ? `${url}${url.includes('?') ? '&' : '?'}fresh=1` : url;
+  const res = await fetch(target, {
+    headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(TRACK_CONNECT_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const error = new Error(`ссылка SoundCloud HTTP ${res.status}`) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+  const meta = (await res.json()) as { url?: string; hls?: boolean };
+  if (typeof meta.url !== 'string' || meta.url === '') throw new Error('SoundCloud не дал ссылку на поток');
+  return { url: meta.url, hls: meta.hls === true };
 }
 
 /** Это SoundCloud-HLS поток (fMP4), который качаем сами и подаём ffmpeg на stdin. */
@@ -497,10 +529,46 @@ function detachClient(station: Station, res: Response): void {
   }
 }
 
-function launchFfmpeg(station: Station, binary: string, proxyPort: number): void {
+async function launchFfmpeg(station: Station, binary: string, proxyPort: number): Promise<void> {
   if (station.removed || station.proc) return;
 
   const hlsPipe = isSoundCloudHls(station.upstream);
+  let hlsPlaylist: HlsPlaylist | null = null;
+  let feeder: AbortController | null = null;
+  if (hlsPipe) {
+    feeder = new AbortController();
+    station.feeder?.abort();
+    station.feeder = feeder;
+    try {
+      hlsPlaylist = await loadHlsPlaylist(station.upstream, feeder.signal);
+    } catch (error) {
+      if (station.removed) return;
+      const text = error instanceof Error ? error.message : String(error);
+      station.failures += 1;
+      station.lastError = `hls: ${text}`;
+      logger.warn(`[radio] hls-поток: ${text}`);
+      const hasListeners = station.clients.size > 0 || station.waiting.size > 0;
+      if (!hasListeners) {
+        scheduleStop(station);
+        return;
+      }
+      if (station.failures >= MAX_START_FAILURES) {
+        failWaiting(station, 'ffmpeg не смог запуститься');
+        return;
+      }
+      if (!station.restartTimer) {
+        station.restartTimer = setTimeout(() => {
+          station.restartTimer = null;
+          if (station.removed) return;
+          if (station.clients.size > 0 || station.waiting.size > 0) ensureRunning(station);
+          else scheduleStop(station);
+        }, RESTART_DELAY_MS);
+      }
+      return;
+    }
+    if (station.removed || station.proc) return;
+  }
+
   const outputArgs = [
     '-vn',
     '-ac',
@@ -525,7 +593,16 @@ function launchFfmpeg(station: Station, binary: string, proxyPort: number): void
   // Короткие пробы: первые кадры идут почти сразу.
   const probeArgs = ['-probesize', '32768', '-analyzeduration', '100000'];
   const args = hlsPipe
-    ? ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-f', 'mp4', '-i', 'pipe:0', ...outputArgs]
+    ? [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        ...probeArgs,
+        ...(hlsPlaylist?.isFmp4 ? ['-f', 'mp4'] : []),
+        '-i',
+        'pipe:0',
+        ...outputArgs,
+      ]
     : [
         '-hide_banner',
         '-loglevel',
@@ -552,16 +629,15 @@ function launchFfmpeg(station: Station, binary: string, proxyPort: number): void
   station.started = false;
   station.launchedAt = Date.now();
 
-  if (hlsPipe) {
-    const feeder = new AbortController();
-    station.feeder?.abort();
-    station.feeder = feeder;
-    proc.on('exit', () => feeder.abort());
+  if (hlsPipe && hlsPlaylist !== null && feeder !== null) {
+    const playlist = hlsPlaylist;
+    const abort = feeder;
+    proc.on('exit', () => abort.abort());
     proc.stdin?.on('error', () => {
       // ffmpeg закрыл вход — не страшно
     });
-    void pipeHlsToStdin(station.upstream, proc.stdin as NodeJS.WritableStream, feeder.signal).catch((error: unknown) => {
-      if (feeder.signal.aborted) return;
+    void pipeHlsPlaylist(playlist, proc.stdin as NodeJS.WritableStream, abort.signal).catch((error: unknown) => {
+      if (abort.signal.aborted) return;
       const text = error instanceof Error ? error.message : String(error);
       station.lastError = text;
       logger.warn(`[radio] hls-поток: ${text}`);
@@ -705,7 +781,7 @@ function ensureRunning(station: Station): void {
         scheduleStop(station);
         return;
       }
-      launchFfmpeg(station, binary, proxyPort);
+      void launchFfmpeg(station, binary, proxyPort);
     })
     .catch((error: unknown) => {
       if (!station.removed) failWaiting(station, error);
@@ -891,41 +967,45 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     return false;
   }
 
-  // SoundCloud-треки отдают JSON {url, hls}: HLS-поток (m3u8) ffmpeg читает
-  // напрямую через локальный прокси — без второго моста и лишних задержек.
+  const controller = new AbortController();
+  if (state) state.trackAbort = controller;
+
+  // SoundCloud-треки отдают JSON {url, hls}: HLS-плейлист и сегменты качаем сами
+  // и подаём ffmpeg на stdin — без второго моста и без задержек на старт.
   let hlsUrl: string | null = null;
+  let hlsPlaylist: HlsPlaylist | null = null;
   let fetchUrl = url;
   if (track.source === 'soundcloud') {
     try {
-      const metaRes = await fetch(url, {
-        headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(TRACK_CONNECT_TIMEOUT_MS),
-      });
-      if (!metaRes.ok) {
-        station.lastError = `трек «${label}»: ссылка SoundCloud HTTP ${metaRes.status}`;
-        logger.warn(`[radio] ${station.lastError}`);
-        return false;
-      }
-      const meta = (await metaRes.json()) as { url?: string; hls?: boolean };
-      if (typeof meta.url !== 'string' || meta.url === '') {
-        station.lastError = `трек «${label}»: SoundCloud не дал ссылку на поток`;
-        logger.warn(`[radio] ${station.lastError}`);
-        return false;
-      }
+      const meta = await fetchSoundCloudMeta(url, false);
       if (meta.hls) {
         hlsUrl = meta.url;
+        try {
+          hlsPlaylist = await loadHlsPlaylist(hlsUrl, controller.signal);
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (status !== 403 && status !== 401 && status !== 410) throw error;
+          // Подпись m3u8 успела протухнуть (~3 мин) — берём свежую.
+          const fresh = await fetchSoundCloudMeta(url, true);
+          if (!fresh.hls) throw error;
+          hlsUrl = fresh.url;
+          hlsPlaylist = await loadHlsPlaylist(hlsUrl, controller.signal);
+        }
       } else {
         fetchUrl = meta.url;
       }
     } catch (error) {
+      if (state && state.trackAbort === controller) state.trackAbort = null;
+      if (state && state.interrupted) {
+        state.interrupted = false;
+        return true;
+      }
       station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
       logger.warn(`[radio] ${station.lastError}`);
       return false;
     }
   }
 
-  const controller = new AbortController();
-  if (state) state.trackAbort = controller;
   const connectTimer = setTimeout(() => controller.abort(), TRACK_CONNECT_TIMEOUT_MS);
 
   let response: Awaited<ReturnType<typeof fetch>> | null = null;
@@ -987,9 +1067,18 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     'pipe:1',
   ];
 
-  // HLS SoundCloud качаем сами и подаём fMP4 на stdin — ffmpeg стартует сразу.
+  // HLS SoundCloud качаем сами и подаём на stdin: fMP4 нужен -f mp4, mp3/adts — автоопределение.
   const args = hlsUrl !== null
-    ? ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-f', 'mp4', '-i', 'pipe:0', ...tailArgs]
+    ? [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        ...probeArgs,
+        ...(hlsPlaylist?.isFmp4 ? ['-f', 'mp4'] : []),
+        '-i',
+        'pipe:0',
+        ...tailArgs,
+      ]
     : ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-i', 'pipe:0', ...tailArgs];
 
   logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'}${hlsUrl !== null ? ', hls→pipe' : ''})`);
@@ -1018,8 +1107,9 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
   startTimer.unref?.();
 
   let source: Readable | null = null;
-  if (hlsUrl !== null) {
-    void pipeHlsToStdin(hlsUrl, proc.stdin as NodeJS.WritableStream, controller.signal).catch((error: unknown) => {
+  if (hlsPlaylist !== null) {
+    const playlist = hlsPlaylist;
+    void pipeHlsPlaylist(playlist, proc.stdin as NodeJS.WritableStream, controller.signal).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       const text = error instanceof Error ? error.message : String(error);
       station.lastError = `трек «${label}»: ${text}`;
