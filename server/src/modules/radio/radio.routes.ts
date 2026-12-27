@@ -1399,7 +1399,10 @@ function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
     const found = state.tracks.findIndex((item) => item.id === target);
     if (found >= 0) {
       state.index = (found + 1) % state.tracks.length;
-      state.sinceJingle += 1;
+      // Ручное переключение через пульт: джингл на этом стыке не играет.
+      // Счётчик начинаем заново с этого трека — джингл появится только после
+      // того, как он и следующий трек доиграют до конца сами (авто-смена).
+      state.sinceJingle = 1;
       return state.tracks[found] ?? null;
     }
   }
