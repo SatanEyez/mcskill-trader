@@ -1229,12 +1229,22 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 class PcmQueue {
   private chunks: Buffer[] = [];
   private offset = 0;
+  /** Хвост чанка, не кратный кадру (4 байта) — переносится в следующий push. */
+  private carry: Buffer = Buffer.alloc(0);
   available = 0;
 
   push(chunk: Buffer): void {
-    const aligned = chunk.length - (chunk.length % 4);
+    let data = chunk;
+    if (this.carry.length > 0) {
+      data = Buffer.concat([this.carry, chunk]);
+      this.carry = Buffer.alloc(0);
+    }
+    const aligned = data.length - (data.length % 4);
+    if (aligned < data.length) {
+      this.carry = Buffer.from(data.subarray(aligned));
+    }
     if (aligned <= 0) return;
-    const buf = aligned === chunk.length ? chunk : chunk.subarray(0, aligned);
+    const buf = aligned === data.length ? data : data.subarray(0, aligned);
     this.chunks.push(buf);
     this.available += buf.length;
   }
@@ -1793,9 +1803,10 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
       });
     }
 
-    // Возобновляем декодеры, если их буфер освободился.
+    // Возобновляем декодеры, когда буфер опустел до ~2.5 с — держим запас,
+    // чтобы не было «голодных» щелчков при сетевых заминках.
     for (const decoder of [state.current, state.next]) {
-      if (decoder && decoder.proc.stdout?.isPaused() && decoder.queue.available < PCM_MAX_QUEUE_BYTES * 0.5) {
+      if (decoder && decoder.proc.stdout?.isPaused() && decoder.queue.available < PCM_FRAME_BYTES * 2.5) {
         decoder.proc.stdout.resume();
       }
     }
@@ -1805,7 +1816,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     if (credit > PCM_FRAME_BYTES * 0.35) credit = PCM_FRAME_BYTES * 0.35;
 
     if (!state.current) {
-      if (state.next && state.next.queue.available >= PCM_FRAME_BYTES * 0.15) {
+      if (state.next && state.next.queue.available >= PCM_FRAME_BYTES * 0.5) {
         promoteNext(state);
         continue;
       }
@@ -1814,7 +1825,9 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     }
 
     if (credit < PCM_CHUNK_BYTES) {
-      await sleep(10);
+      // Спим ровно до следующего кадра, а не фиксированные 10 мс — поток ровнее.
+      const needMs = Math.ceil(((PCM_CHUNK_BYTES - credit) / PCM_FRAME_BYTES) * 1000);
+      await sleep(Math.max(2, Math.min(12, needMs)));
       continue;
     }
 
@@ -1826,7 +1839,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     // или sample) — сразу, как только готов следующий трек.
     if (!state.xfade && state.next) {
       const next = state.next;
-      const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.15;
+      const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.5;
       const touchesJingle = cur.track.source === 'jingle' || next.track.source === 'jingle';
       const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : XFADE_BYTES;
       const nearEnd = cur.ended && cur.queue.available <= normalXfade;
@@ -1859,6 +1872,12 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
         logger.info(`[radio] плейлист: кроссфейд → «${state.currentTitle ?? '?'}» (${finished.track.source ?? '?'})`);
       }
     } else {
+      // Не отдаём недонабранный кусок: если декодер ещё не успел насыпать
+      // полный чанк — ждём (тишину в середину трека не вставляем).
+      if (!cur.ended && cur.queue.available < PCM_CHUNK_BYTES) {
+        await sleep(5);
+        continue;
+      }
       const chunk = cur.queue.take(PCM_CHUNK_BYTES);
       if (chunk === null) {
         if (cur.ended) {
@@ -1867,10 +1886,10 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
           credit = Math.min(credit, PCM_CHUNK_BYTES);
           continue;
         }
-        out = Buffer.alloc(PCM_CHUNK_BYTES);
-      } else {
-        out = padPcm(chunk);
+        await sleep(5);
+        continue;
       }
+      out = padPcm(chunk);
     }
 
     // Короткое нарастание после старта/переключения.
