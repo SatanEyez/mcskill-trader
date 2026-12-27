@@ -17,6 +17,7 @@ import { importRouter } from './modules/import/import.routes.js';
 import { newsRouter } from './modules/news/news.routes.js';
 import { presenceRouter } from './modules/presence/presence.routes.js';
 import { prefixRouter, roleRouter } from './modules/rbac/access.routes.js';
+import { radioRouter } from './modules/radio/radio.routes.js';
 import { resourceRouter } from './modules/resources/resource.routes.js';
 import { settingsRouter } from './modules/settings/settings.routes.js';
 import { statsRouter } from './modules/stats/stats.routes.js';
@@ -93,6 +94,11 @@ export function createApp(): Express {
   app.use('/api/stats', statsRouter);
   app.use('/api/presence', presenceRouter);
   app.use('/api/chat', chatRouter);
+
+  // Радио-мост AAC → MP3 для мода Dragon's Radio Mod. Адрес скрытый (см. radio.routes.ts),
+  // наружу отдаётся только через редирект с сайта: /radio/<token>.css → сюда.
+  app.use('/r', radioRouter);
+
   app.use('/api', notFound);
 
   // Иконки прайса лежат в git и отдаются статикой (и в dev, и в проде:

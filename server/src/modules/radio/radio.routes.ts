@@ -1,0 +1,515 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, createWriteStream, existsSync, renameSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
+import { Router, type Request, type Response } from 'express';
+import { logger } from '../../utils/logger.js';
+
+/**
+ * Радио-мост AAC → MP3 для мода Dragon's Radio Mod.
+ *
+ * Официальные потоки «Радио Рекорд» идут в HE-AAC (`.aacp`) или HLS, а мод
+ * умеет декодировать только MP3 (JLayer 1.0.1). Здесь один процесс ffmpeg на
+ * поток перекодирует AAC в MP3-кадры и раздаёт их сразу всем слушателям.
+ *
+ * Адрес намеренно неочевидный: `/r/<RADIO_KEY>/stream.mp3?u=<aacp>&b=<битрейт>`.
+ * Наружу он не светится: на сайте mcskilltrader.xo.je в админке есть конвертер,
+ * который выдаёт короткую ссылку `/radio/<token>.css` с редиректом сюда.
+ */
+
+const RADIO_KEY = 'tQfPDOZwa1aXMZotEI0X';
+
+/** Статический ffmpeg для Linux (Render): скачивается один раз в /tmp. */
+const FFMPEG_VERSION = 'b6.1.1';
+const FFMPEG_URL = `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_VERSION}/ffmpeg-linux-x64.gz`;
+
+/** Источники, которые разрешено перекодировать (чтобы эндпоинт не стал открытым прокси). */
+const ALLOWED_HOSTS = ['hostingradio.ru', 'radiorecord.ru'] as const;
+const BITRATES = ['64', '96', '128', '160', '192'] as const;
+const DEFAULT_BITRATE = '128';
+
+const IDLE_STOP_MS = 15_000;
+const RESTART_DELAY_MS = 1_500;
+const MAX_START_FAILURES = 3;
+const SLOW_CLIENT_LIMIT = 1_500_000;
+const START_TIMEOUT_MS = 20_000;
+
+interface Station {
+  key: string;
+  upstream: string;
+  bitrate: string;
+  /** Слушатели, которым уже отдан заголовок 200 и которые получают кадры. */
+  clients: Set<Response>;
+  /** Слушатели, которые ждут первый кадр от ffmpeg. */
+  waiting: Set<Response>;
+  proc: ChildProcess | null;
+  started: boolean;
+  frames: number;
+  failures: number;
+  launchedAt: number;
+  stopTimer: NodeJS.Timeout | null;
+  restartTimer: NodeJS.Timeout | null;
+  startTimer: NodeJS.Timeout | null;
+  removed: boolean;
+}
+
+const stations = new Map<string, Station>();
+let ffmpegPromise: Promise<string> | null = null;
+
+function queryString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Проверяет ссылку на поток и возвращает нормализованный URL или null. */
+function parseUpstream(raw: string | undefined): string | null {
+  if (!raw) return null;
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.username || url.password) return null;
+  if (url.port && url.port !== '80' && url.port !== '443') return null;
+
+  const host = url.hostname.toLowerCase();
+  const allowed = ALLOWED_HOSTS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  if (!allowed) return null;
+
+  url.hash = '';
+  return url.toString();
+}
+
+function parseBitrate(value: string | undefined): string {
+  return value && (BITRATES as readonly string[]).includes(value) ? value : DEFAULT_BITRATE;
+}
+
+async function downloadFfmpeg(): Promise<string> {
+  const target = join(tmpdir(), `rr-ffmpeg-${FFMPEG_VERSION}`);
+  try {
+    if (existsSync(target) && statSync(target).size > 5_000_000) return target;
+  } catch {
+    // файл не дочитан с прошлой попытки — скачаем заново
+  }
+
+  const part = `${target}.part`;
+
+  try {
+    const response = await fetch(FFMPEG_URL, { redirect: 'follow' });
+    if (!response.ok || !response.body) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const body = Readable.fromWeb(
+      response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+    );
+    await pipeline(body, createGunzip(), createWriteStream(part));
+    chmodSync(part, 0o755);
+    renameSync(part, target);
+    logger.info(`[radio] ffmpeg ${FFMPEG_VERSION} скачан (${Math.round(statSync(target).size / 1e6)} МБ)`);
+    return target;
+  } catch (error) {
+    rmSync(part, { force: true });
+    throw error;
+  }
+}
+
+/** Путь к ffmpeg: FFMPEG_PATH (локальная отладка) или скачанный бинарник. */
+async function resolveFfmpeg(): Promise<string> {
+  const fromEnv = process.env.FFMPEG_PATH;
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+
+  if (!ffmpegPromise) {
+    ffmpegPromise = downloadFfmpeg().catch((error) => {
+      ffmpegPromise = null;
+      throw error;
+    });
+  }
+
+  return ffmpegPromise;
+}
+
+function sendText(res: Response, status: number, text: string): void {
+  if (res.headersSent || res.destroyed) return;
+  res.status(status).type('text/plain; charset=utf-8').send(text);
+}
+
+function writeStreamHead(res: Response, bitrate: string): void {
+  if (res.headersSent || res.destroyed) return;
+
+  res.status(200);
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('icy-name', 'Record Radio MP3 relay');
+  res.setHeader('icy-br', bitrate);
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  res.socket?.setNoDelay(true);
+  res.socket?.setTimeout(0);
+}
+
+function dropStation(station: Station): void {
+  if (station.removed) return;
+  station.removed = true;
+
+  if (station.stopTimer) {
+    clearTimeout(station.stopTimer);
+    station.stopTimer = null;
+  }
+  if (station.restartTimer) {
+    clearTimeout(station.restartTimer);
+    station.restartTimer = null;
+  }
+  if (station.startTimer) {
+    clearTimeout(station.startTimer);
+    station.startTimer = null;
+  }
+
+  const proc = station.proc;
+  station.proc = null;
+  if (proc) {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // процесс уже завершился
+    }
+  }
+
+  if (stations.get(station.key) === station) {
+    stations.delete(station.key);
+  }
+}
+
+function scheduleStop(station: Station): void {
+  if (station.clients.size > 0 || station.waiting.size > 0) return;
+  if (station.stopTimer) return;
+
+  station.stopTimer = setTimeout(() => {
+    station.stopTimer = null;
+    if (station.clients.size === 0 && station.waiting.size === 0) {
+      dropStation(station);
+    }
+  }, IDLE_STOP_MS);
+  station.stopTimer.unref?.();
+}
+
+function failWaiting(station: Station, reason: unknown): void {
+  logger.error(
+    '[radio] поток недоступен:',
+    reason instanceof Error ? reason.message : String(reason),
+  );
+
+  for (const waiting of station.waiting) {
+    sendText(waiting, 502, 'Radio stream is not available');
+  }
+  station.waiting.clear();
+
+  for (const client of station.clients) {
+    try {
+      client.destroy();
+    } catch {
+      // соединение уже закрыто
+    }
+  }
+  station.clients.clear();
+
+  scheduleStop(station);
+}
+
+function detachClient(station: Station, res: Response): void {
+  const wasWaiting = station.waiting.delete(res);
+  const wasClient = station.clients.delete(res);
+  if (!wasWaiting && !wasClient) return;
+
+  if (!res.writableEnded && !res.destroyed) {
+    try {
+      res.end();
+    } catch {
+      // соединение уже закрыто
+    }
+  }
+
+  if (station.clients.size === 0 && station.waiting.size === 0) {
+    scheduleStop(station);
+  }
+}
+
+function launchFfmpeg(station: Station, binary: string): void {
+  if (station.removed || station.proc) return;
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-reconnect',
+    '1',
+    '-reconnect_streamed',
+    '1',
+    '-reconnect_delay_max',
+    '5',
+    '-i',
+    station.upstream,
+    '-vn',
+    '-ac',
+    '2',
+    '-ar',
+    '44100',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    `${station.bitrate}k`,
+    // Без ID3v2 и Xing: на входе у мода чистый поток MP3-кадров (JLayer).
+    '-id3v2_version',
+    '0',
+    '-write_xing',
+    '0',
+    '-flush_packets',
+    '1',
+    '-f',
+    'mp3',
+    'pipe:1',
+  ];
+
+  logger.info(`[radio] запуск ffmpeg ${station.bitrate}k ← ${station.upstream}`);
+
+  const proc = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  station.proc = proc;
+  station.started = false;
+  station.launchedAt = Date.now();
+
+  let stderrTail = '';
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-600);
+  });
+
+  station.startTimer = setTimeout(() => {
+    station.startTimer = null;
+    if (!station.started && station.proc === proc) {
+      stderrTail = `${stderrTail} [нет данных за ${START_TIMEOUT_MS} мс]`;
+      proc.kill('SIGKILL');
+    }
+  }, START_TIMEOUT_MS);
+  station.startTimer.unref?.();
+
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    if (chunk.length === 0 || station.removed) return;
+
+    if (station.startTimer) {
+      clearTimeout(station.startTimer);
+      station.startTimer = null;
+    }
+
+    if (!station.started) {
+      station.started = true;
+      station.failures = 0;
+
+      for (const waiting of station.waiting) {
+        station.clients.add(waiting);
+        writeStreamHead(waiting, station.bitrate);
+      }
+      station.waiting.clear();
+
+      logger.info(`[radio] поток пошёл: ${station.bitrate}k ← ${station.upstream}`);
+    }
+
+    station.frames += 1;
+
+    for (const client of station.clients) {
+      if (client.destroyed || client.writableEnded) {
+        station.clients.delete(client);
+        continue;
+      }
+
+      // Медленный клиент не должен копить мегабайты в памяти процесса.
+      if (client.writableLength > SLOW_CLIENT_LIMIT) {
+        station.clients.delete(client);
+        client.destroy();
+        continue;
+      }
+
+      client.write(chunk);
+    }
+
+    if (station.clients.size === 0 && station.waiting.size === 0) {
+      scheduleStop(station);
+    }
+  });
+
+  proc.on('error', (error) => {
+    stderrTail = `${stderrTail} ${error.message}`;
+  });
+
+  proc.on('exit', (code, signal) => {
+    if (station.startTimer) {
+      clearTimeout(station.startTimer);
+      station.startTimer = null;
+    }
+    if (station.proc === proc) station.proc = null;
+    const wasStarted = station.started;
+    station.started = false;
+
+    const tail = stderrTail.trim();
+    if (!wasStarted) {
+      station.failures += 1;
+      logger.warn(
+        `[radio] ffmpeg завершился до старта (код ${String(code)}, сигнал ${String(signal)})${tail ? `: ${tail}` : ''}`,
+      );
+    } else if (tail) {
+      logger.warn(`[radio] ffmpeg: ${tail}`);
+    }
+
+    if (station.removed) return;
+
+    const hasListeners = station.clients.size > 0 || station.waiting.size > 0;
+    if (!hasListeners) {
+      scheduleStop(station);
+      return;
+    }
+
+    if (!wasStarted && station.failures >= MAX_START_FAILURES) {
+      failWaiting(station, 'ffmpeg не смог запуститься');
+      return;
+    }
+
+    if (!station.restartTimer) {
+      station.restartTimer = setTimeout(() => {
+        station.restartTimer = null;
+        if (station.removed) return;
+        if (station.clients.size > 0 || station.waiting.size > 0) {
+          ensureRunning(station);
+        } else {
+          scheduleStop(station);
+        }
+      }, RESTART_DELAY_MS);
+      station.restartTimer.unref?.();
+    }
+  });
+}
+
+function ensureRunning(station: Station): void {
+  if (station.removed || station.proc) return;
+
+  if (station.restartTimer) {
+    clearTimeout(station.restartTimer);
+    station.restartTimer = null;
+  }
+  if (station.stopTimer) {
+    clearTimeout(station.stopTimer);
+    station.stopTimer = null;
+  }
+
+  resolveFfmpeg()
+    .then((binary) => {
+      if (station.removed) return;
+      if (station.clients.size === 0 && station.waiting.size === 0) {
+        scheduleStop(station);
+        return;
+      }
+      launchFfmpeg(station, binary);
+    })
+    .catch((error: unknown) => {
+      if (!station.removed) failWaiting(station, error);
+    });
+}
+
+function getStation(key: string, upstream: string, bitrate: string): Station {
+  const existing = stations.get(key);
+  if (existing) return existing;
+
+  const station: Station = {
+    key,
+    upstream,
+    bitrate,
+    clients: new Set(),
+    waiting: new Set(),
+    proc: null,
+    started: false,
+    frames: 0,
+    failures: 0,
+    launchedAt: 0,
+    stopTimer: null,
+    restartTimer: null,
+    startTimer: null,
+    removed: false,
+  };
+
+  stations.set(key, station);
+  return station;
+}
+
+function handleStream(req: Request, res: Response): void {
+  const key = String(req.params.key ?? '');
+  if (key !== RADIO_KEY) {
+    sendText(res, 404, 'Not found');
+    return;
+  }
+
+  const upstream = parseUpstream(queryString(req.query.u));
+  if (upstream === null) {
+    sendText(res, 400, 'Unsupported upstream');
+    return;
+  }
+
+  const bitrate = parseBitrate(queryString(req.query.b));
+
+  if (req.method === 'HEAD') {
+    writeStreamHead(res, bitrate);
+    res.end();
+    return;
+  }
+
+  const stationKey = `${bitrate}|${upstream}`;
+  const station = getStation(stationKey, upstream, bitrate);
+
+  if (station.stopTimer) {
+    clearTimeout(station.stopTimer);
+    station.stopTimer = null;
+  }
+
+  res.on('close', () => detachClient(station, res));
+  res.on('error', () => detachClient(station, res));
+
+  if (station.started) {
+    station.clients.add(res);
+    writeStreamHead(res, bitrate);
+  } else {
+    station.waiting.add(res);
+  }
+
+  ensureRunning(station);
+}
+
+export const radioRouter = Router();
+
+radioRouter.get('/:key/stream.mp3', handleStream);
+radioRouter.head('/:key/stream.mp3', handleStream);
+
+/** Диагностика для отладки: сколько станций и слушателей сейчас активно. */
+radioRouter.get('/:key/status', (req, res) => {
+  if (String(req.params.key ?? '') !== RADIO_KEY) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    stations: [...stations.values()].map((station) => ({
+      bitrate: station.bitrate,
+      upstream: station.upstream,
+      clients: station.clients.size,
+      waiting: station.waiting.size,
+      started: station.started,
+      frames: station.frames,
+      uptimeMs: station.launchedAt > 0 ? Date.now() - station.launchedAt : 0,
+    })),
+  });
+});
