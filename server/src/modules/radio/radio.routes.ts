@@ -1368,6 +1368,13 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
   const state = station.playlist;
   if (!state || station.removed) return;
 
+  // Переключение на трек, которого ещё нет в загруженном списке (только что
+  // добавили в плейлист) — принудительно перечитываем манифест, иначе прыжок
+  // потеряется и заиграет следующий трек по очереди.
+  if (state.jump && !state.tracks.some((item) => item.id === state.jump?.trackId)) {
+    state.fetchedAt = 0;
+  }
+
   if (state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS) {
     try {
       const manifest = await fetchPlaylistManifest(state.token);
