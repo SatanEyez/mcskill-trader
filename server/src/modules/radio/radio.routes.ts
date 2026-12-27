@@ -124,6 +124,8 @@ interface PlaylistState {
   sinceJingle: number;
   /** Кнопка «внезапный sample»: сыграть джингл прямо сейчас. */
   forceJingle: boolean;
+  /** Срочный переход (переключение трека или sample): кроссфейд сразу, не дожидаясь конца трека. */
+  urgent: boolean;
   /** Текущий играющий трек (декодер PCM). */
   current: PcmDecoder | null;
   /** Подготовленный следующий трек. */
@@ -1488,6 +1490,7 @@ function promoteNext(state: PlaylistState): void {
   const next = state.next;
   if (!next) return;
   state.next = null;
+  state.urgent = false;
   state.current = next;
   state.currentTitle = next.track.title ?? null;
   // Короткое нарастание в начале трека (после паузы/переключения).
@@ -1557,7 +1560,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     }
 
     const cur = state.current;
-    const urgent = state.jump !== null || state.forceJingle;
+    const urgent = state.urgent || state.jump !== null || state.forceJingle;
 
     // Пора начинать кроссфейд? Обычный — только когда декодер текущего трека
     // уже дочитал его до конца (осталось ≤ 2.5 с в буфере); срочный (переключение
@@ -1574,6 +1577,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
         );
         state.xfade = { next, totalBytes, doneBytes: 0 };
         state.fadeIn = null;
+        state.urgent = false;
       }
     }
 
@@ -1717,6 +1721,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
     if (sample) {
       // Внезапный sample: джингл играет сразу, после него — следующий трек.
       state.forceJingle = true;
+      state.urgent = true;
       continue;
     }
     if (pauseParam !== undefined || volumeParam !== undefined) continue;
@@ -1724,9 +1729,11 @@ function handlePlaylistControl(req: Request, res: Response): void {
     state.liveSeq = seq;
     if (track !== '') {
       state.jump = { trackId: track, seq };
+      state.urgent = true;
     } else {
       // Авто-режим: доигрываем текущий, дальше — по кругу.
       state.jump = null;
+      state.urgent = false;
     }
   }
 
@@ -1771,6 +1778,7 @@ function handlePlaylistStream(req: Request, res: Response): void {
     jingle: null,
     sinceJingle: 0,
     forceJingle: false,
+    urgent: false,
     current: null,
     next: null,
     preparing: false,
