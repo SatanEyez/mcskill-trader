@@ -21,6 +21,11 @@ export const PERMISSIONS = [
   { key: 'import.run', group: 'Импорт', label: 'Массовый импорт прайса' },
   { key: 'news.write', group: 'Новости', label: 'Публикация новостей' },
   { key: 'settings.manage', group: 'Оформление', label: 'Сезонное оформление сайта' },
+  {
+    key: 'radio.manage',
+    group: 'Радио',
+    label: 'Доступ к разделу «Радио»: плеер, станции, плейлисты и эфир',
+  },
   { key: 'stats.view', group: 'Панель', label: 'Статистика посещений' },
   { key: 'logs.read', group: 'Журнал', label: 'Просмотр журнала действий' },
   { key: 'support.read', group: 'Обращения', label: 'Просмотр обращений' },
