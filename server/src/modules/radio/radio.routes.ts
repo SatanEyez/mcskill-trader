@@ -1074,6 +1074,23 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
   return produced;
 }
 
+/** Заранее прогревает PHP-кеш резолва следующего трека — переключение станет мгновенным. */
+function prefetchNextTrack(state: PlaylistState): void {
+  const next = state.tracks[state.index % state.tracks.length];
+  if (!next || next.source !== 'soundcloud' || typeof next.url !== 'string' || next.url === '') return;
+  const url = next.url;
+  setTimeout(() => {
+    void fetch(url, {
+      headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    })
+      .then((res) => res.arrayBuffer())
+      .catch(() => {
+        // прогрев не критичен
+      });
+  }, 1200).unref?.();
+}
+
 async function runPlaylistStation(station: Station): Promise<void> {
   const state = station.playlist;
   if (!state || state.running || station.removed) return;
@@ -1085,9 +1102,9 @@ async function runPlaylistStation(station: Station): Promise<void> {
     while (!station.removed) {
       if (station.clients.size === 0 && station.waiting.size === 0) break;
 
-      // Манифест перечитываем, когда устарел или когда с сайта пришло переключение.
-      const needRefresh =
-        state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS || state.jump !== null;
+      // Манифест перечитываем, только когда устарел: при переключении трек уже
+      // есть в загруженном списке, лишний запрос к сайту только добавляет задержки.
+      const needRefresh = state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS;
       if (needRefresh) {
         try {
           const manifest = await fetchPlaylistManifest(state.token);
@@ -1110,7 +1127,18 @@ async function runPlaylistStation(station: Station): Promise<void> {
       if (state.jump) {
         const target = state.jump.trackId;
         state.jump = null;
-        const found = state.tracks.findIndex((item) => item.id === target);
+        let found = state.tracks.findIndex((item) => item.id === target);
+        if (found < 0) {
+          // Трек только что добавили в плейлист — перечитываем манифест.
+          try {
+            const manifest = await fetchPlaylistManifest(state.token);
+            state.tracks = manifest.tracks;
+            state.fetchedAt = Date.now();
+            found = state.tracks.findIndex((item) => item.id === target);
+          } catch {
+            // не получилось — пойдём по очереди
+          }
+        }
         if (found >= 0) {
           track = state.tracks[found];
           state.index = (found + 1) % state.tracks.length;
@@ -1122,6 +1150,7 @@ async function runPlaylistStation(station: Station): Promise<void> {
       }
       if (!track) continue;
 
+      prefetchNextTrack(state);
       const played = await playPlaylistTrack(station, binary, track);
       if (station.removed) break;
       // Пока играл трек, админ нажал «в эфир» — сразу переходим к выбранному.
