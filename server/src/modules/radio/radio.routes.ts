@@ -1631,6 +1631,13 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
     }
   }
 
+  // Запоминаем, было ли это ручное переключение: если такой трек не запустится
+  // (DRM/запрет SoundCloud), не подменяем его следующим по очереди, а сообщаем
+  // об ошибке и оставляем эфир на текущем треке.
+  const manualJump = state.jump !== null || state.forceJingle;
+  const indexBefore = state.index;
+  const sinceBefore = state.sinceJingle;
+
   const track = pickNextTrack(state);
   if (!track) return;
 
@@ -1642,9 +1649,19 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
     }
     state.next = decoder;
   } catch (error) {
-    station.lastError = error instanceof Error ? error.message : String(error);
-    logger.warn(`[radio] плейлист: ${station.lastError}`);
-    await sleep(TRACK_FAIL_DELAY_MS);
+    const message = error instanceof Error ? error.message : String(error);
+    if (manualJump) {
+      // Откатываем очередь и снимаем срочность — текущий трек продолжает играть.
+      state.index = indexBefore;
+      state.sinceJingle = sinceBefore;
+      state.urgent = false;
+      station.lastError = `Трек «${track.title ?? '?'}» не воспроизвести: ${message}`;
+      logger.warn(`[radio] плейлист: ${station.lastError}`);
+    } else {
+      station.lastError = message;
+      logger.warn(`[radio] плейлист: ${station.lastError}`);
+      await sleep(TRACK_FAIL_DELAY_MS);
+    }
   }
 }
 
