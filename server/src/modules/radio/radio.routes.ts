@@ -80,6 +80,8 @@ interface Station {
   removed: boolean;
   /** Режим плейлист-станции: треки идут по очереди и по кругу (null — обычный AAC-поток). */
   playlist: PlaylistState | null;
+  /** Отмена подкачки HLS-сегментов SoundCloud (для станций в режиме hls→pipe). */
+  feeder?: AbortController | null;
 }
 
 interface PlaylistTrack {
@@ -167,6 +169,75 @@ function parseBitrate(value: string | undefined): string {
 function isAllowedHost(host: string): boolean {
   const lower = host.toLowerCase();
   return ALLOWED_HOSTS.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`));
+}
+
+/**
+ * SoundCloud-треки приходят как HLS (fMP4: init.mp4 + сегменты .m4s).
+ * ffmpeg с HLS-демультиплексором стартует несколько секунд, поэтому качаем
+ * плейлист и сегменты сами (Node умеет DNS и keep-alive) и подаём fMP4 на
+ * stdin ffmpeg — первые MP3-кадры идут почти сразу.
+ */
+async function pipeHlsToStdin(hlsUrl: string, stdin: NodeJS.WritableStream, signal: AbortSignal): Promise<void> {
+  const m3u8Res = await fetch(hlsUrl, { headers: { 'User-Agent': TRACK_UA }, signal });
+  if (!m3u8Res.ok) throw new Error(`hls m3u8 HTTP ${m3u8Res.status}`);
+  const text = await m3u8Res.text();
+
+  let initUrl: string | null = null;
+  const segments: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '') continue;
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const match = /URI="([^"]+)"/.exec(line);
+      if (match?.[1]) initUrl = new URL(match[1], hlsUrl).toString();
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    segments.push(new URL(line, hlsUrl).toString());
+  }
+  if (segments.length === 0) throw new Error('hls: в плейлисте нет сегментов');
+
+  const writeUrl = async (url: string): Promise<void> => {
+    const res = await fetch(url, { headers: { 'User-Agent': TRACK_UA }, signal });
+    if (!res.ok || !res.body) throw new Error(`hls сегмент HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return;
+      }
+      if (!stdin.write(value)) {
+        await new Promise<void>((resolve) => stdin.once('drain', () => resolve()));
+      }
+    }
+  };
+
+  try {
+    if (initUrl !== null) await writeUrl(initUrl);
+    for (const segment of segments) {
+      if (signal.aborted) break;
+      await writeUrl(segment);
+    }
+  } finally {
+    try {
+      stdin.end();
+    } catch {
+      // stdin уже закрыт
+    }
+  }
+}
+
+/** Это SoundCloud-HLS поток (fMP4), который качаем сами и подаём ffmpeg на stdin. */
+function isSoundCloudHls(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return host.endsWith('soundcloud.cloud') || host.endsWith('sndcdn.com');
+  } catch {
+    return false;
+  }
 }
 
 let tunnelServer: Server | null = null;
@@ -429,26 +500,8 @@ function detachClient(station: Station, res: Response): void {
 function launchFfmpeg(station: Station, binary: string, proxyPort: number): void {
   if (station.removed || station.proc) return;
 
-  const args = [
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    // Имена хостов резолвит Node (см. ensureTunnel): у статического ffmpeg DNS не работает.
-    '-http_proxy',
-    `http://127.0.0.1:${proxyPort}`,
-    '-reconnect',
-    '1',
-    '-reconnect_streamed',
-    '1',
-    '-reconnect_delay_max',
-    '5',
-    // Короткие пробы: первые кадры идут почти сразу.
-    '-probesize',
-    '32768',
-    '-analyzeduration',
-    '100000',
-    '-i',
-    station.upstream,
+  const hlsPipe = isSoundCloudHls(station.upstream);
+  const outputArgs = [
     '-vn',
     '-ac',
     '2',
@@ -469,13 +522,56 @@ function launchFfmpeg(station: Station, binary: string, proxyPort: number): void
     'mp3',
     'pipe:1',
   ];
+  // Короткие пробы: первые кадры идут почти сразу.
+  const probeArgs = ['-probesize', '32768', '-analyzeduration', '100000'];
+  const args = hlsPipe
+    ? ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-f', 'mp4', '-i', 'pipe:0', ...outputArgs]
+    : [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        // Имена хостов резолвит Node (см. ensureTunnel): у статического ffmpeg DNS не работает.
+        '-http_proxy',
+        `http://127.0.0.1:${proxyPort}`,
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '5',
+        ...probeArgs,
+        '-i',
+        station.upstream,
+        ...outputArgs,
+      ];
 
-  logger.info(`[radio] запуск ffmpeg ${station.bitrate}k ← ${station.upstream}`);
+  logger.info(`[radio] запуск ffmpeg ${station.bitrate}k ← ${station.upstream}${hlsPipe ? ' (hls→pipe)' : ''}`);
 
-  const proc = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(binary, args, { stdio: [hlsPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   station.proc = proc;
   station.started = false;
   station.launchedAt = Date.now();
+
+  if (hlsPipe) {
+    const feeder = new AbortController();
+    station.feeder?.abort();
+    station.feeder = feeder;
+    proc.on('exit', () => feeder.abort());
+    proc.stdin?.on('error', () => {
+      // ffmpeg закрыл вход — не страшно
+    });
+    void pipeHlsToStdin(station.upstream, proc.stdin as NodeJS.WritableStream, feeder.signal).catch((error: unknown) => {
+      if (feeder.signal.aborted) return;
+      const text = error instanceof Error ? error.message : String(error);
+      station.lastError = text;
+      logger.warn(`[radio] hls-поток: ${text}`);
+      try {
+        proc.stdin?.end();
+      } catch {
+        // вход уже закрыт
+      }
+    });
+  }
 
   let stderrTail = '';
   proc.stderr?.on('data', (chunk: Buffer) => {
@@ -891,43 +987,14 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     'pipe:1',
   ];
 
-  let args: string[];
-  if (hlsUrl !== null) {
-    const proxyPort = await ensureTunnel();
-    args = [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      // Имена хостов резолвит Node (см. ensureTunnel): у статического ffmpeg DNS не работает.
-      '-http_proxy',
-      `http://127.0.0.1:${proxyPort}`,
-      '-reconnect',
-      '1',
-      '-reconnect_streamed',
-      '1',
-      '-reconnect_delay_max',
-      '5',
-      ...probeArgs,
-      '-i',
-      hlsUrl,
-      ...tailArgs,
-    ];
-  } else {
-    args = [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      // Вход через stdin: ffmpeg не ходит в сеть, поэтому прокси и DNS ему не нужны.
-      ...probeArgs,
-      '-i',
-      'pipe:0',
-      ...tailArgs,
-    ];
-  }
+  // HLS SoundCloud качаем сами и подаём fMP4 на stdin — ffmpeg стартует сразу.
+  const args = hlsUrl !== null
+    ? ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-f', 'mp4', '-i', 'pipe:0', ...tailArgs]
+    : ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-i', 'pipe:0', ...tailArgs];
 
-  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'}${hlsUrl !== null ? ', hls' : ''})`);
+  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'}${hlsUrl !== null ? ', hls→pipe' : ''})`);
 
-  const proc = spawn(binary, args, { stdio: [hlsUrl !== null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+  const proc = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   station.proc = proc;
   station.launchedAt = Date.now();
 
@@ -951,7 +1018,19 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
   startTimer.unref?.();
 
   let source: Readable | null = null;
-  if (hlsUrl === null && response?.body) {
+  if (hlsUrl !== null) {
+    void pipeHlsToStdin(hlsUrl, proc.stdin as NodeJS.WritableStream, controller.signal).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      const text = error instanceof Error ? error.message : String(error);
+      station.lastError = `трек «${label}»: ${text}`;
+      logger.warn(`[radio] ${station.lastError}`);
+      try {
+        proc.stdin?.end();
+      } catch {
+        // вход уже закрыт
+      }
+    });
+  } else if (response?.body) {
     source = Readable.fromWeb(
       response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
     );
