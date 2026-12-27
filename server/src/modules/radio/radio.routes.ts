@@ -442,6 +442,11 @@ function launchFfmpeg(station: Station, binary: string, proxyPort: number): void
     '1',
     '-reconnect_delay_max',
     '5',
+    // Короткие пробы: первые кадры идут почти сразу.
+    '-probesize',
+    '32768',
+    '-analyzeduration',
+    '100000',
     '-i',
     station.upstream,
     '-vn',
@@ -775,7 +780,7 @@ function broadcastPlaylistChunk(station: Station, chunk: Buffer): void {
   }
 }
 
-/** Проигрывает один трек плейлиста через ffmpeg (вход — pipe:0, выход — MP3-кадры). */
+/** Проигрывает один трек плейлиста через ffmpeg (выход — MP3-кадры). */
 async function playPlaylistTrack(station: Station, binary: string, track: PlaylistTrack): Promise<boolean> {
   const state = station.playlist;
   const label = track.title ?? '?';
@@ -790,35 +795,82 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     return false;
   }
 
+  // SoundCloud-треки отдают JSON {url, hls}: HLS-поток (m3u8) ffmpeg читает
+  // напрямую через локальный прокси — без второго моста и лишних задержек.
+  let hlsUrl: string | null = null;
+  let fetchUrl = url;
+  if (track.source === 'soundcloud') {
+    try {
+      const metaRes = await fetch(url, {
+        headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(TRACK_CONNECT_TIMEOUT_MS),
+      });
+      if (!metaRes.ok) {
+        station.lastError = `трек «${label}»: ссылка SoundCloud HTTP ${metaRes.status}`;
+        logger.warn(`[radio] ${station.lastError}`);
+        return false;
+      }
+      const meta = (await metaRes.json()) as { url?: string; hls?: boolean };
+      if (typeof meta.url !== 'string' || meta.url === '') {
+        station.lastError = `трек «${label}»: SoundCloud не дал ссылку на поток`;
+        logger.warn(`[radio] ${station.lastError}`);
+        return false;
+      }
+      if (meta.hls) {
+        hlsUrl = meta.url;
+      } else {
+        fetchUrl = meta.url;
+      }
+    } catch (error) {
+      station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
+      logger.warn(`[radio] ${station.lastError}`);
+      return false;
+    }
+  }
+
   const controller = new AbortController();
   if (state) state.trackAbort = controller;
   const connectTimer = setTimeout(() => controller.abort(), TRACK_CONNECT_TIMEOUT_MS);
 
-  let response: Awaited<ReturnType<typeof fetch>>;
-  try {
-    response = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': TRACK_UA }, signal: controller.signal });
-  } catch (error) {
+  let response: Awaited<ReturnType<typeof fetch>> | null = null;
+  if (hlsUrl === null) {
+    try {
+      response = await fetch(fetchUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': TRACK_UA },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      clearTimeout(connectTimer);
+      if (state && state.trackAbort === controller) state.trackAbort = null;
+      if (state && state.interrupted) {
+        state.interrupted = false;
+        return true;
+      }
+      station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
+      logger.warn(`[radio] ${station.lastError}`);
+      return false;
+    }
     clearTimeout(connectTimer);
-    station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
-    logger.warn(`[radio] ${station.lastError}`);
-    return false;
-  }
-  clearTimeout(connectTimer);
 
-  if (!response.ok || !response.body) {
-    controller.abort();
-    station.lastError = `трек «${label}»: HTTP ${response.status}`;
-    logger.warn(`[radio] ${station.lastError}`);
-    return false;
+    if (!response.ok || !response.body) {
+      controller.abort();
+      if (state && state.trackAbort === controller) state.trackAbort = null;
+      if (state && state.interrupted) {
+        state.interrupted = false;
+        return true;
+      }
+      station.lastError = `трек «${label}»: HTTP ${response.status}`;
+      logger.warn(`[radio] ${station.lastError}`);
+      return false;
+    }
+  } else {
+    clearTimeout(connectTimer);
   }
 
-  const args = [
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    // Вход через stdin: ffmpeg не ходит в сеть, поэтому прокси и DNS ему не нужны.
-    '-i',
-    'pipe:0',
+  // Короткие пробы: без них ffmpeg «слушает» поток секундами, прежде чем отдать первые кадры.
+  const probeArgs = ['-probesize', '32768', '-analyzeduration', '100000'];
+  const tailArgs = [
     '-vn',
     '-ac',
     '2',
@@ -839,9 +891,43 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     'pipe:1',
   ];
 
-  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'})`);
+  let args: string[];
+  if (hlsUrl !== null) {
+    const proxyPort = await ensureTunnel();
+    args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      // Имена хостов резолвит Node (см. ensureTunnel): у статического ffmpeg DNS не работает.
+      '-http_proxy',
+      `http://127.0.0.1:${proxyPort}`,
+      '-reconnect',
+      '1',
+      '-reconnect_streamed',
+      '1',
+      '-reconnect_delay_max',
+      '5',
+      ...probeArgs,
+      '-i',
+      hlsUrl,
+      ...tailArgs,
+    ];
+  } else {
+    args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      // Вход через stdin: ffmpeg не ходит в сеть, поэтому прокси и DNS ему не нужны.
+      ...probeArgs,
+      '-i',
+      'pipe:0',
+      ...tailArgs,
+    ];
+  }
 
-  const proc = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'}${hlsUrl !== null ? ', hls' : ''})`);
+
+  const proc = spawn(binary, args, { stdio: [hlsUrl !== null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
   station.proc = proc;
   station.launchedAt = Date.now();
 
@@ -864,17 +950,20 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
   }, START_TIMEOUT_MS);
   startTimer.unref?.();
 
-  const source = Readable.fromWeb(
-    response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
-  );
-  source.on('error', () => {
-    try {
-      proc.stdin?.end();
-    } catch {
-      // вход уже закрыт
-    }
-  });
-  source.pipe(proc.stdin as NodeJS.WritableStream);
+  let source: Readable | null = null;
+  if (hlsUrl === null && response?.body) {
+    source = Readable.fromWeb(
+      response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+    );
+    source.on('error', () => {
+      try {
+        proc.stdin?.end();
+      } catch {
+        // вход уже закрыт
+      }
+    });
+    source.pipe(proc.stdin as NodeJS.WritableStream);
+  }
 
   await new Promise<void>((resolve) => {
     proc.on('error', () => resolve());
@@ -884,7 +973,7 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
       if (state && state.trackAbort === controller) state.trackAbort = null;
       controller.abort();
       try {
-        source.destroy();
+        source?.destroy();
       } catch {
         // поток уже закрыт
       }
