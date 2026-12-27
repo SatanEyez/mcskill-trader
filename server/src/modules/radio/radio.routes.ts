@@ -1193,10 +1193,15 @@ class EqProcessor {
           f.y1 = y;
           x = y;
         }
-        let v = Math.round(x);
-        if (v > 32767) v = 32767;
-        else if (v < -32768) v = -32768;
-        out.writeInt16LE(v, off + ch * 2);
+        // Мягкий лимитер: подъём полос не должен превращаться в жёсткий клиппинг.
+        const KNEE = 26000;
+        let v = x;
+        const abs = Math.abs(v);
+        if (abs > KNEE) {
+          v = Math.sign(v) * (KNEE + (32767 - KNEE) * Math.tanh((abs - KNEE) / (32767 - KNEE)));
+        }
+        const sample = Math.round(v);
+        out.writeInt16LE(sample > 32767 ? 32767 : sample < -32768 ? -32768 : sample, off + ch * 2);
       }
     }
     return out;
