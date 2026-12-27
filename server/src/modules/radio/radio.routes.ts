@@ -140,6 +140,12 @@ interface PlaylistState {
   paused: boolean;
   /** Громкость эфира: 0..1. */
   volume: number;
+  /** Пресет эквалайзера ('flat', 'club', … или 'custom'). */
+  eqPreset: string;
+  /** Усиление полос эквалайзера, дБ (-12..+12), 5 полос. */
+  eqGains: number[];
+  /** Эквалайзер (biquad-фильтры по каналам); null — выключен (flat). */
+  eq: EqProcessor | null;
   /** Постоянный энкодер станции: PCM → MP3. */
   encoder: ChildProcess | null;
 }
@@ -1065,6 +1071,122 @@ function broadcastPlaylistChunk(station: Station, chunk: Buffer): void {
   }
 }
 
+// ── Эквалайзер эфира (как на DJ-пульте) ────────────────────────
+//
+// 5 полос: низкие (shelf 80 Гц), 250 Гц, 1 кГц, 3.5 кГц, высокие (shelf 10 кГц).
+// Фильтры biquad (RBJ cookbook) крутятся прямо в PCM-микшере — эквалайзер
+// слышен у всех слушателей сразу и не требует перезапуска потока.
+
+/** Пресеты эквалайзера: усиление 5 полос в дБ. */
+const EQ_PRESETS: Record<string, number[]> = {
+  flat: [0, 0, 0, 0, 0],
+  bass: [6, 3, 0, 0, 1],
+  club: [4, 2, 0, 2, 3],
+  pop: [-1, 2, 4, 2, -1],
+  rock: [4, 1, -2, 2, 4],
+  electronic: [5, 2, 0, 3, 4],
+  vocal: [-2, 0, 5, 3, 0],
+  lofi: [3, 1, -2, -4, -6],
+  radio: [-4, 3, 4, 2, -2],
+};
+
+const EQ_BANDS: { type: 'lowshelf' | 'peaking' | 'highshelf'; freq: number; q: number }[] = [
+  { type: 'lowshelf', freq: 80, q: 0.707 },
+  { type: 'peaking', freq: 250, q: 1.0 },
+  { type: 'peaking', freq: 1000, q: 1.0 },
+  { type: 'peaking', freq: 3500, q: 1.0 },
+  { type: 'highshelf', freq: 10000, q: 0.707 },
+];
+
+interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+function eqCoeffs(type: 'lowshelf' | 'peaking' | 'highshelf', sampleRate: number, freq: number, gainDb: number, q: number): BiquadCoeffs {
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = (2 * Math.PI * freq) / sampleRate;
+  const cos = Math.cos(w0);
+  const sin = Math.sin(w0);
+
+  if (type === 'peaking') {
+    const alpha = sin / (2 * q);
+    const a0 = 1 + alpha / A;
+    return {
+      b0: (1 + alpha * A) / a0,
+      b1: (-2 * cos) / a0,
+      b2: (1 - alpha * A) / a0,
+      a1: (-2 * cos) / a0,
+      a2: (1 - alpha / A) / a0,
+    };
+  }
+
+  const alpha = (sin / 2) * Math.sqrt(2);
+  const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+  if (type === 'lowshelf') {
+    const a0 = A + 1 + (A - 1) * cos + twoSqrtAAlpha;
+    return {
+      b0: (A * (A + 1 - (A - 1) * cos + twoSqrtAAlpha)) / a0,
+      b1: (2 * A * (A - 1 - (A + 1) * cos)) / a0,
+      b2: (A * (A + 1 - (A - 1) * cos - twoSqrtAAlpha)) / a0,
+      a1: (-2 * (A - 1 + (A + 1) * cos)) / a0,
+      a2: (A + 1 + (A - 1) * cos - twoSqrtAAlpha) / a0,
+    };
+  }
+  const a0 = A + 1 - (A - 1) * cos + twoSqrtAAlpha;
+  return {
+    b0: (A * (A + 1 + (A - 1) * cos + twoSqrtAAlpha)) / a0,
+    b1: (-2 * A * (A - 1 + (A + 1) * cos)) / a0,
+    b2: (A * (A + 1 + (A - 1) * cos - twoSqrtAAlpha)) / a0,
+    a1: (2 * (A - 1 - (A + 1) * cos)) / a0,
+    a2: (A + 1 - (A - 1) * cos - twoSqrtAAlpha) / a0,
+  };
+}
+
+class EqProcessor {
+  private filters: { c: BiquadCoeffs; x1: number; x2: number; y1: number; y2: number }[][] = [];
+
+  setGains(gains: number[]): void {
+    this.filters = EQ_BANDS.map((band, index) => {
+      const gainDb = Math.max(-12, Math.min(12, Number(gains[index]) || 0));
+      const coeffs = eqCoeffs(band.type, PCM_RATE, band.freq, gainDb, band.q);
+      return [
+        { c: coeffs, x1: 0, x2: 0, y1: 0, y2: 0 },
+        { c: coeffs, x1: 0, x2: 0, y1: 0, y2: 0 },
+      ];
+    });
+  }
+
+  /** Обрабатывает PCM-чанк (s16le stereo) по всем полосам. */
+  process(buf: Buffer): Buffer {
+    if (this.filters.length === 0) return buf;
+    const out = Buffer.allocUnsafe(buf.length);
+    for (let off = 0; off + 3 < buf.length; off += 4) {
+      for (let ch = 0; ch < 2; ch += 1) {
+        let x = buf.readInt16LE(off + ch * 2);
+        for (const bandFilters of this.filters) {
+          const f = bandFilters[ch];
+          if (!f) continue;
+          const y = f.c.b0 * x + f.c.b1 * f.x1 + f.c.b2 * f.x2 - f.c.a1 * f.y1 - f.c.a2 * f.y2;
+          f.x2 = f.x1;
+          f.x1 = x;
+          f.y2 = f.y1;
+          f.y1 = y;
+          x = y;
+        }
+        let v = Math.round(x);
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        out.writeInt16LE(v, off + ch * 2);
+      }
+    }
+    return out;
+  }
+}
+
 // ── Плейлист-станция: PCM-микшер ──────────────────────────────
 //
 // Каждый трек декодируется своим ffmpeg в PCM (s16le, 44.1 кГц, стерео),
@@ -1630,6 +1752,11 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
 
     if (state.volume < 0.999) out = scalePcm(out, state.volume);
 
+    // Эквалайзер (DJ-пресеты и ручные полосы).
+    if (state.eq && state.eqGains.some((gain) => Math.abs(gain) > 0.05)) {
+      out = state.eq.process(out);
+    }
+
     credit -= PCM_CHUNK_BYTES;
     await writePcm(state, out);
   }
@@ -1715,6 +1842,8 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const sample = queryString(req.query.sample) === '1';
   const pauseParam = queryString(req.query.pause);
   const volumeParam = queryString(req.query.volume);
+  const eqParam = queryString(req.query.eq);
+  const gainsParam = queryString(req.query.g);
 
   let matched = 0;
   for (const station of stations.values()) {
@@ -1729,6 +1858,23 @@ function handlePlaylistControl(req: Request, res: Response): void {
       const value = Number(volumeParam);
       if (Number.isFinite(value)) state.volume = Math.max(0, Math.min(1, value / 100));
     }
+    if (eqParam !== undefined) {
+      const preset = eqParam.trim().toLowerCase();
+      let gains = EQ_PRESETS[preset] ?? null;
+      if (preset === 'custom' && typeof gainsParam === 'string' && gainsParam !== '') {
+        const parsed = gainsParam
+          .split(',')
+          .map((value) => Number(value))
+          .filter((value) => Number.isFinite(value));
+        if (parsed.length === 5) gains = parsed.map((value) => Math.max(-12, Math.min(12, value)));
+      }
+      if (gains !== null) {
+        state.eqPreset = EQ_PRESETS[preset] ? preset : 'custom';
+        state.eqGains = gains.slice();
+        if (!state.eq) state.eq = new EqProcessor();
+        state.eq.setGains(state.eqGains);
+      }
+    }
 
     if (sample) {
       // Внезапный sample: джингл играет сразу, после него — следующий трек.
@@ -1736,7 +1882,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
       state.urgent = true;
       continue;
     }
-    if (pauseParam !== undefined || volumeParam !== undefined) continue;
+    if (pauseParam !== undefined || volumeParam !== undefined || eqParam !== undefined) continue;
 
     state.liveSeq = seq;
     if (track !== '') {
@@ -1798,6 +1944,9 @@ function handlePlaylistStream(req: Request, res: Response): void {
     fadeIn: null,
     paused: false,
     volume: 1,
+    eqPreset: 'flat',
+    eqGains: [0, 0, 0, 0, 0],
+    eq: null,
     encoder: null,
   });
 
@@ -1858,6 +2007,7 @@ radioRouter.get('/:key/status', (req, res) => {
             jump: station.playlist.jump?.trackId ?? null,
             paused: station.playlist.paused,
             volume: station.playlist.volume,
+            eq: { preset: station.playlist.eqPreset, gains: station.playlist.eqGains },
             sinceJingle: station.playlist.sinceJingle,
           }
         : null,
