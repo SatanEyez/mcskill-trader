@@ -1669,6 +1669,16 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
     }
   }
 
+  // Переключение на трек, которого нет в манифесте (удалён или недоступен):
+  // не подменяем его следующим по очереди, а сообщаем и оставляем текущий трек.
+  if (state.jump && !state.tracks.some((item) => item.id === state.jump?.trackId)) {
+    state.jump = null;
+    state.urgent = false;
+    station.lastError = 'Трек недоступен для воспроизведения (удалён или SoundCloud не отдаёт его поток)';
+    logger.warn(`[radio] плейлист: ${station.lastError}`);
+    return;
+  }
+
   // Запоминаем, было ли это ручное переключение: если такой трек не запустится
   // (DRM/запрет SoundCloud), не подменяем его следующим по очереди, а сообщаем
   // об ошибке и оставляем эфир на текущем треке.
@@ -1880,6 +1890,8 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     if (!state.current) {
       if (state.next && state.next.queue.available >= PCM_FRAME_BYTES * 0.5) {
         promoteNext(state);
+        // Успешный старт трека — старая ошибка эфира больше не актуальна.
+        station.lastError = '';
         continue;
       }
       await sleep(10);
@@ -1932,6 +1944,7 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
         state.currentTitle = finished.track.title ?? null;
         state.trackPlayedBytes = xfade.doneBytes;
         state.currentDuration = finished.duration;
+        station.lastError = '';
         logger.info(`[radio] плейлист: кроссфейд → «${state.currentTitle ?? '?'}» (${finished.track.source ?? '?'})`);
       }
     } else {
