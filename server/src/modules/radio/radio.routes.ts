@@ -89,6 +89,15 @@ interface PlaylistTrack {
   title?: string;
   source?: string;
   url?: string;
+  /** Известная длительность, сек (для плавного затухания в конце трека). */
+  duration?: number;
+}
+
+/** Джингл-семпл станции: играет после каждых `every` песен и по кнопке «Sample». */
+interface JingleConfig {
+  every: number;
+  url: string;
+  duration: number;
 }
 
 interface PlaylistState {
@@ -109,6 +118,28 @@ interface PlaylistState {
   trackAbort: AbortController | null;
   /** Текущий трек оборван переключением — не считать это ошибкой. */
   interrupted: boolean;
+  /** Настройки джингла из манифеста (null — джингла нет). */
+  jingle: JingleConfig | null;
+  /** Сколько песен сыграно с последнего джингла. */
+  sinceJingle: number;
+  /** Кнопка «внезапный sample»: сыграть джингл прямо сейчас. */
+  forceJingle: boolean;
+  /** Текущий играющий трек (декодер PCM). */
+  current: PcmDecoder | null;
+  /** Подготовленный следующий трек. */
+  next: PcmDecoder | null;
+  /** Идёт подготовка следующего трека. */
+  preparing: boolean;
+  /** Активный кроссфейд между текущим и следующим треком. */
+  xfade: { next: PcmDecoder; totalBytes: number; doneBytes: number } | null;
+  /** Короткое нарастание громкости в начале трека. */
+  fadeIn: { totalBytes: number; doneBytes: number } | null;
+  /** Пауза эфира: звук не отдаётся слушателям. */
+  paused: boolean;
+  /** Громкость эфира: 0..1. */
+  volume: number;
+  /** Постоянный энкодер станции: PCM → MP3. */
+  encoder: ChildProcess | null;
 }
 
 const stations = new Map<string, Station>();
@@ -176,6 +207,8 @@ interface HlsPlaylist {
   segments: string[];
   /** fMP4 (init.mp4 + .m4s) — тогда ffmpeg нужен -f mp4; иначе (mp3/adts) — автоопределение. */
   isFmp4: boolean;
+  /** Суммарная длительность по EXTINF, сек (0 — неизвестна). */
+  duration: number;
 }
 
 /**
@@ -194,9 +227,15 @@ async function loadHlsPlaylist(hlsUrl: string, signal: AbortSignal): Promise<Hls
 
   let initUrl: string | null = null;
   const segments: string[] = [];
+  let duration = 0;
+  let pendingDuration = 0;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (line === '') continue;
+    if (line.startsWith('#EXTINF:')) {
+      pendingDuration = parseFloat(line.slice(8)) || 0;
+      continue;
+    }
     if (line.startsWith('#EXT-X-MAP:')) {
       const match = /URI="([^"]+)"/.exec(line);
       if (match?.[1]) initUrl = new URL(match[1], hlsUrl).toString();
@@ -204,10 +243,12 @@ async function loadHlsPlaylist(hlsUrl: string, signal: AbortSignal): Promise<Hls
     }
     if (line.startsWith('#')) continue;
     segments.push(new URL(line, hlsUrl).toString());
+    duration += pendingDuration;
+    pendingDuration = 0;
   }
   if (segments.length === 0) throw new Error('hls: в плейлисте нет сегментов');
 
-  return { initUrl, segments, isFmp4: initUrl !== null };
+  return { initUrl, segments, isFmp4: initUrl !== null, duration };
 }
 
 /** Пишет init-сегмент и сегменты в stdin ffmpeg по мере чтения. */
@@ -933,6 +974,7 @@ function handleStream(req: Request, res: Response): void {
 interface PlaylistManifest {
   tracks: PlaylistTrack[];
   live: { seq: number; track: string | null } | null;
+  jingle: JingleConfig | null;
 }
 
 async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
@@ -948,6 +990,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
   const data = (await response.json()) as {
     tracks?: PlaylistTrack[];
     live?: { seq?: number; track?: string | null };
+    jingle?: { every?: number; url?: string; duration?: number };
   };
   const tracks = Array.isArray(data.tracks)
     ? data.tracks.filter(
@@ -969,7 +1012,16 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
       }
     : null;
 
-  return { tracks, live };
+  const jingle =
+    data.jingle && typeof data.jingle.url === 'string' && data.jingle.url !== ''
+      ? {
+          every: Number(data.jingle.every) || 0,
+          url: data.jingle.url,
+          duration: Number(data.jingle.duration) || 0,
+        }
+      : null;
+
+  return { tracks, live, jingle };
 }
 
 async function resolvePlaylistTrackUrl(track: PlaylistTrack): Promise<string | null> {
@@ -1011,110 +1063,372 @@ function broadcastPlaylistChunk(station: Station, chunk: Buffer): void {
   }
 }
 
-/** Проигрывает один трек плейлиста через ffmpeg (выход — MP3-кадры). */
-async function playPlaylistTrack(station: Station, binary: string, track: PlaylistTrack): Promise<boolean> {
-  const state = station.playlist;
+// ── Плейлист-станция: PCM-микшер ──────────────────────────────
+//
+// Каждый трек декодируется своим ffmpeg в PCM (s16le, 44.1 кГц, стерео),
+// микшер в Node отдаёт PCM в темпе реального времени в один постоянный
+// энкодер (PCM → MP3), а кадры энкодера уходят слушателям. Такой тракт даёт:
+//   • плавные переходы (кроссфейд) между треками и джинглом без пауз;
+//   • громкость и паузу в реальном времени;
+//   • мгновенное переключение трека в эфире с затуханием.
+
+const PCM_RATE = 44100;
+const PCM_CHANNELS = 2;
+const PCM_FRAME_BYTES = PCM_RATE * PCM_CHANNELS * 2; // байт PCM в секунду
+const PCM_CHUNK_BYTES = 4096; // ~23 мс
+const PCM_MAX_QUEUE_BYTES = Math.round(PCM_FRAME_BYTES * 3.5);
+const XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 2.5); // кроссфейд 2.5 с
+const URGENT_XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 1.2);
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Очередь PCM-байт (s16le stereo: 4 байта на кадр). */
+class PcmQueue {
+  private chunks: Buffer[] = [];
+  private offset = 0;
+  available = 0;
+
+  push(chunk: Buffer): void {
+    const aligned = chunk.length - (chunk.length % 4);
+    if (aligned <= 0) return;
+    const buf = aligned === chunk.length ? chunk : chunk.subarray(0, aligned);
+    this.chunks.push(buf);
+    this.available += buf.length;
+  }
+
+  /** Забирает до n байт (кратно 4); null — если пусто. */
+  take(n: number): Buffer | null {
+    const wantMax = n - (n % 4);
+    if (this.available === 0 || wantMax <= 0) return null;
+    const want = Math.min(wantMax, this.available);
+    const first = this.chunks[0];
+    if (!first) return null;
+    if (first.length - this.offset >= want) {
+      const out = first.subarray(this.offset, this.offset + want);
+      this.offset += want;
+      this.available -= want;
+      if (this.offset >= first.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(want);
+    let written = 0;
+    while (written < want) {
+      const cur = this.chunks[0];
+      if (!cur) break;
+      const avail = cur.length - this.offset;
+      const part = Math.min(avail, want - written);
+      cur.copy(out, written, this.offset, this.offset + part);
+      written += part;
+      this.offset += part;
+      this.available -= part;
+      if (this.offset >= cur.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+    }
+    return written === want ? out : out.subarray(0, written);
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.offset = 0;
+    this.available = 0;
+  }
+}
+
+interface PcmDecoder {
+  track: PlaylistTrack;
+  proc: ChildProcess;
+  queue: PcmQueue;
+  ended: boolean;
+  stopped: boolean;
+  abort: AbortController;
+}
+
+/** Дополняет PCM-чанк тишиной до размера PCM_CHUNK_BYTES. */
+function padPcm(buf: Buffer | null): Buffer {
+  if (buf === null) return Buffer.alloc(PCM_CHUNK_BYTES);
+  if (buf.length === PCM_CHUNK_BYTES) return buf;
+  if (buf.length > PCM_CHUNK_BYTES) return buf.subarray(0, PCM_CHUNK_BYTES);
+  const out = Buffer.alloc(PCM_CHUNK_BYTES);
+  buf.copy(out, 0, 0, buf.length);
+  return out;
+}
+
+/** Множитель громкости к PCM-чанку (16-битные сэмплы). */
+function scalePcm(buf: Buffer, gain: number): Buffer {
+  if (gain >= 0.999) return buf;
+  const out = Buffer.allocUnsafe(buf.length);
+  for (let off = 0; off + 1 < buf.length; off += 2) {
+    let v = Math.round(buf.readInt16LE(off) * gain);
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    out.writeInt16LE(v, off);
+  }
+  return out;
+}
+
+/** Кроссфейд: equal-power смешивание текущего трека с началом следующего. */
+function mixCrossfade(
+  cur: PcmDecoder,
+  xf: { next: PcmDecoder; totalBytes: number; doneBytes: number },
+): Buffer {
+  const curBuf = padPcm(cur.queue.take(PCM_CHUNK_BYTES));
+  const nextBuf = padPcm(xf.next.queue.take(PCM_CHUNK_BYTES));
+  const out = Buffer.allocUnsafe(PCM_CHUNK_BYTES);
+  const total = xf.totalBytes;
+  for (let off = 0; off + 3 < PCM_CHUNK_BYTES; off += 4) {
+    const pos = Math.min(1, (xf.doneBytes + off) / total);
+    const gainCur = Math.cos((pos * Math.PI) / 2);
+    const gainNext = Math.sin((pos * Math.PI) / 2);
+    for (const delta of [0, 2]) {
+      let v = Math.round(curBuf.readInt16LE(off + delta) * gainCur + nextBuf.readInt16LE(off + delta) * gainNext);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      out.writeInt16LE(v, off + delta);
+    }
+  }
+  xf.doneBytes += PCM_CHUNK_BYTES;
+  return out;
+}
+
+function stopDecoder(decoder: PcmDecoder): void {
+  if (decoder.stopped) return;
+  decoder.stopped = true;
+  decoder.abort.abort();
+  try {
+    decoder.proc.kill('SIGKILL');
+  } catch {
+    // уже остановлен
+  }
+  decoder.queue.clear();
+}
+
+/** Выбирает следующий трек: «внезапный sample», ручное переключение, джингл или очередь. */
+function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
+  const jingle = state.jingle;
+  const makeJingle = (): PlaylistTrack => ({
+    id: 'jingle',
+    title: 'Джингл WARP S Radio',
+    source: 'jingle',
+    url: jingle?.url ?? '',
+    duration: jingle?.duration ?? 0,
+  });
+
+  if (state.forceJingle && jingle !== null) {
+    state.forceJingle = false;
+    state.sinceJingle = 0;
+    return makeJingle();
+  }
+
+  if (state.jump) {
+    const target = state.jump.trackId;
+    state.jump = null;
+    const found = state.tracks.findIndex((item) => item.id === target);
+    if (found >= 0) {
+      state.index = (found + 1) % state.tracks.length;
+      state.sinceJingle += 1;
+      return state.tracks[found] ?? null;
+    }
+  }
+
+  if (jingle !== null && jingle.every > 0 && state.sinceJingle >= jingle.every && state.tracks.length > 0) {
+    state.sinceJingle = 0;
+    return makeJingle();
+  }
+
+  if (state.tracks.length === 0) return null;
+  const track = state.tracks[state.index % state.tracks.length] ?? null;
+  state.index = (state.index + 1) % state.tracks.length;
+  state.sinceJingle += 1;
+  return track;
+}
+
+/** Запускает декодер трека: вход — HLS/MP3 (как раньше), выход — PCM s16le 44.1 кГц стерео. */
+async function startDecoder(station: Station, binary: string, track: PlaylistTrack): Promise<PcmDecoder> {
   const label = track.title ?? '?';
-  if (state) {
-    state.interrupted = false;
-    state.currentTitle = label;
-  }
-  const url = await resolvePlaylistTrackUrl(track).catch(() => null);
-  if (url === null) {
-    station.lastError = `трек «${label}»: не удалось получить ссылку`;
-    logger.warn(`[radio] ${station.lastError}`);
-    return false;
-  }
+  const url = await resolvePlaylistTrackUrl(track);
+  if (url === null) throw new Error(`трек «${label}»: нет ссылки`);
 
-  const controller = new AbortController();
-  if (state) state.trackAbort = controller;
+  const abort = new AbortController();
 
-  // SoundCloud-треки отдают JSON {url, hls}: HLS-плейлист и сегменты качаем сами
-  // и подаём ffmpeg на stdin — без второго моста и без задержек на старт.
-  let hlsUrl: string | null = null;
   let hlsPlaylist: HlsPlaylist | null = null;
   let fetchUrl = url;
   if (track.source === 'soundcloud') {
-    try {
-      const meta = await fetchSoundCloudMeta(url, false);
-      if (meta.hls) {
-        hlsUrl = meta.url;
-        try {
-          hlsPlaylist = await loadHlsPlaylist(hlsUrl, controller.signal);
-        } catch (error) {
-          const status = (error as { status?: number }).status;
-          if (status !== 403 && status !== 401 && status !== 410) throw error;
-          // Подпись m3u8 успела протухнуть (~3 мин) — берём свежую.
-          const fresh = await fetchSoundCloudMeta(url, true);
-          if (!fresh.hls) throw error;
-          hlsUrl = fresh.url;
-          hlsPlaylist = await loadHlsPlaylist(hlsUrl, controller.signal);
-        }
-      } else {
-        fetchUrl = meta.url;
+    const meta = await fetchSoundCloudMeta(url, false);
+    if (meta.hls) {
+      try {
+        hlsPlaylist = await loadHlsPlaylist(meta.url, abort.signal);
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        if (status !== 403 && status !== 401 && status !== 410) throw error;
+        // Подпись m3u8 успела протухнуть (~3 мин) — берём свежую.
+        const fresh = await fetchSoundCloudMeta(url, true);
+        if (!fresh.hls) throw error;
+        hlsPlaylist = await loadHlsPlaylist(fresh.url, abort.signal);
       }
-    } catch (error) {
-      if (state && state.trackAbort === controller) state.trackAbort = null;
-      if (state && state.interrupted) {
-        state.interrupted = false;
-        return true;
-      }
-      station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
-      logger.warn(`[radio] ${station.lastError}`);
-      return false;
+    } else {
+      fetchUrl = meta.url;
     }
   }
 
-  const connectTimer = setTimeout(() => controller.abort(), TRACK_CONNECT_TIMEOUT_MS);
-
-  let response: Awaited<ReturnType<typeof fetch>> | null = null;
-  if (hlsUrl === null) {
-    try {
-      response = await fetch(fetchUrl, {
-        redirect: 'follow',
-        headers: { 'User-Agent': TRACK_UA },
-        signal: controller.signal,
-      });
-    } catch (error) {
-      clearTimeout(connectTimer);
-      if (state && state.trackAbort === controller) state.trackAbort = null;
-      if (state && state.interrupted) {
-        state.interrupted = false;
-        return true;
-      }
-      station.lastError = `трек «${label}»: ${error instanceof Error ? error.message : String(error)}`;
-      logger.warn(`[radio] ${station.lastError}`);
-      return false;
-    }
-    clearTimeout(connectTimer);
-
-    if (!response.ok || !response.body) {
-      controller.abort();
-      if (state && state.trackAbort === controller) state.trackAbort = null;
-      if (state && state.interrupted) {
-        state.interrupted = false;
-        return true;
-      }
-      station.lastError = `трек «${label}»: HTTP ${response.status}`;
-      logger.warn(`[radio] ${station.lastError}`);
-      return false;
-    }
-  } else {
-    clearTimeout(connectTimer);
-  }
-
-  // Короткие пробы: без них ffmpeg «слушает» поток секундами, прежде чем отдать первые кадры.
   const probeArgs = ['-probesize', '32768', '-analyzeduration', '100000'];
-  const tailArgs = [
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    ...probeArgs,
+    ...(hlsPlaylist?.isFmp4 ? ['-f', 'mp4'] : []),
+    '-i',
+    'pipe:0',
     '-vn',
     '-ac',
     '2',
     '-ar',
     '44100',
+    '-f',
+    's16le',
+    'pipe:1',
+  ];
+
+  const proc = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const decoder: PcmDecoder = { track, proc, queue: new PcmQueue(), ended: false, stopped: false, abort };
+
+  proc.stdin?.on('error', () => {
+    // декодер закрыл вход — не страшно
+  });
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    if (decoder.stopped) return;
+    const text = chunk.toString('utf8').trim();
+    if (text) logger.warn(`[radio] плейлист, «${label}»: ${text.slice(-200)}`);
+  });
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    decoder.queue.push(chunk);
+    if (decoder.queue.available > PCM_MAX_QUEUE_BYTES) proc.stdout?.pause();
+  });
+  proc.stdout?.on('end', () => {
+    decoder.ended = true;
+  });
+  proc.on('exit', () => {
+    decoder.ended = true;
+  });
+
+  if (hlsPlaylist !== null) {
+    const playlist = hlsPlaylist;
+    void pipeHlsPlaylist(playlist, proc.stdin as NodeJS.WritableStream, abort.signal).catch(() => {
+      // поток оборван — декодер завершится сам
+    });
+  } else {
+    void (async () => {
+      try {
+        const res = await fetch(fetchUrl, {
+          redirect: 'follow',
+          headers: { 'User-Agent': TRACK_UA },
+          signal: abort.signal,
+        });
+        if (!res.ok || !res.body) {
+          try {
+            proc.stdin?.end();
+          } catch {
+            // вход уже закрыт
+          }
+          return;
+        }
+        const source = Readable.fromWeb(
+          res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+        );
+        source.on('error', () => {
+          try {
+            proc.stdin?.end();
+          } catch {
+            // вход уже закрыт
+          }
+        });
+        source.pipe(proc.stdin as NodeJS.WritableStream);
+      } catch {
+        try {
+          proc.stdin?.end();
+        } catch {
+          // вход уже закрыт
+        }
+      }
+    })();
+  }
+
+  return decoder;
+}
+
+/** Готовит следующий трек заранее, чтобы переход (кроссфейд) был без паузы. */
+async function prepareNextTrack(station: Station, binary: string): Promise<void> {
+  const state = station.playlist;
+  if (!state || station.removed) return;
+
+  if (state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS) {
+    try {
+      const manifest = await fetchPlaylistManifest(state.token);
+      state.tracks = manifest.tracks;
+      state.jingle = manifest.jingle;
+      state.fetchedAt = Date.now();
+      // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
+      if (manifest.live && manifest.live.seq > state.liveSeq) {
+        state.liveSeq = manifest.live.seq;
+        if (manifest.live.track) state.jump = { trackId: manifest.live.track, seq: manifest.live.seq };
+      }
+      if (state.index >= state.tracks.length) state.index = 0;
+    } catch (error) {
+      if (state.tracks.length === 0) {
+        station.lastError = error instanceof Error ? error.message : String(error);
+        await sleep(TRACK_FAIL_DELAY_MS);
+        return;
+      }
+      state.fetchedAt = Date.now();
+    }
+  }
+
+  const track = pickNextTrack(state);
+  if (!track) return;
+
+  try {
+    const decoder = await startDecoder(station, binary, track);
+    if (station.removed || state.jump || state.forceJingle || state.next) {
+      stopDecoder(decoder);
+      return;
+    }
+    state.next = decoder;
+  } catch (error) {
+    station.lastError = error instanceof Error ? error.message : String(error);
+    logger.warn(`[radio] плейлист: ${station.lastError}`);
+    await sleep(TRACK_FAIL_DELAY_MS);
+  }
+}
+
+/** Один постоянный энкодер станции: PCM → MP3-кадры слушателям. */
+function ensureEncoder(station: Station, binary: string): void {
+  const state = station.playlist;
+  if (!state) return;
+  const existing = state.encoder;
+  if (existing && existing.exitCode === null && !existing.killed) return;
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    's16le',
+    '-ar',
+    '44100',
+    '-ac',
+    '2',
+    '-i',
+    'pipe:0',
     '-c:a',
     'libmp3lame',
     '-b:a',
     `${station.bitrate}k`,
+    // Без ID3v2 и Xing: на входе у мода чистый поток MP3-кадров (JLayer).
     '-id3v2_version',
     '0',
     '-write_xing',
@@ -1125,24 +1439,8 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     'mp3',
     'pipe:1',
   ];
-
-  // HLS SoundCloud качаем сами и подаём на stdin: fMP4 нужен -f mp4, mp3/adts — автоопределение.
-  const args = hlsUrl !== null
-    ? [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        ...probeArgs,
-        ...(hlsPlaylist?.isFmp4 ? ['-f', 'mp4'] : []),
-        '-i',
-        'pipe:0',
-        ...tailArgs,
-      ]
-    : ['-hide_banner', '-loglevel', 'error', ...probeArgs, '-i', 'pipe:0', ...tailArgs];
-
-  logger.info(`[radio] плейлист: трек «${label}» (${track.source ?? '?'}${hlsUrl !== null ? ', hls→pipe' : ''})`);
-
   const proc = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  state.encoder = proc;
   station.proc = proc;
   station.launchedAt = Date.now();
 
@@ -1151,106 +1449,190 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
     stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-400);
   });
   proc.stdin?.on('error', () => {
-    // ffmpeg закрыл вход раньше конца трека — не страшно
+    // энкодер закрыл вход
   });
-
-  let produced = false;
-  let trackStopped = false;
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    broadcastPlaylistChunk(station, chunk);
+  });
   proc.on('exit', () => {
-    trackStopped = true;
+    if (state.encoder === proc) state.encoder = null;
+    if (station.proc === proc) station.proc = null;
+    const tail = stderrTail.trim();
+    if (tail && !station.removed) {
+      station.lastError = tail;
+      logger.warn(`[radio] плейлист, энкодер: ${tail}`);
+    }
   });
-  if (proc.stdout) {
-    void paceStdout(
-      proc.stdout,
-      station.bitrate,
-      () => trackStopped || station.removed,
-      (chunk: Buffer) => {
-        produced = true;
-        broadcastPlaylistChunk(station, chunk);
-      },
-    ).catch(() => {
-      // поток закрылся — штатное завершение трека
-    });
-  }
-
-  const startTimer = setTimeout(() => {
-    if (!produced) proc.kill('SIGKILL');
-  }, START_TIMEOUT_MS);
-  startTimer.unref?.();
-
-  let source: Readable | null = null;
-  if (hlsPlaylist !== null) {
-    const playlist = hlsPlaylist;
-    void pipeHlsPlaylist(playlist, proc.stdin as NodeJS.WritableStream, controller.signal).catch((error: unknown) => {
-      if (controller.signal.aborted) return;
-      const text = error instanceof Error ? error.message : String(error);
-      station.lastError = `трек «${label}»: ${text}`;
-      logger.warn(`[radio] ${station.lastError}`);
-      try {
-        proc.stdin?.end();
-      } catch {
-        // вход уже закрыт
-      }
-    });
-  } else if (response?.body) {
-    source = Readable.fromWeb(
-      response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
-    );
-    source.on('error', () => {
-      try {
-        proc.stdin?.end();
-      } catch {
-        // вход уже закрыт
-      }
-    });
-    source.pipe(proc.stdin as NodeJS.WritableStream);
-  }
-
-  await new Promise<void>((resolve) => {
-    proc.on('error', () => resolve());
-    proc.on('exit', () => {
-      clearTimeout(startTimer);
-      if (station.proc === proc) station.proc = null;
-      if (state && state.trackAbort === controller) state.trackAbort = null;
-      controller.abort();
-      try {
-        source?.destroy();
-      } catch {
-        // поток уже закрыт
-      }
-      const tail = stderrTail.trim();
-      if (tail && !(state && state.interrupted)) {
-        station.lastError = tail;
-        logger.warn(`[radio] плейлист, трек «${label}»: ${tail}`);
-      }
-      resolve();
-    });
-  });
-
-  // Трек оборван переключением — для цикла станции это не ошибка.
-  if (state && state.interrupted) {
-    state.interrupted = false;
-    return true;
-  }
-
-  return produced;
 }
 
-/** Заранее прогревает PHP-кеш резолва следующего трека — переключение станет мгновенным. */
-function prefetchNextTrack(state: PlaylistState): void {
-  const next = state.tracks[state.index % state.tracks.length];
-  if (!next || next.source !== 'soundcloud' || typeof next.url !== 'string' || next.url === '') return;
-  const url = next.url;
-  setTimeout(() => {
-    void fetch(url, {
-      headers: { 'User-Agent': TRACK_UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    })
-      .then((res) => res.arrayBuffer())
-      .catch(() => {
-        // прогрев не критичен
+async function writePcm(state: PlaylistState, buf: Buffer): Promise<void> {
+  const enc = state.encoder;
+  const stdin = enc?.stdin;
+  if (!enc || !stdin || stdin.destroyed) return;
+  if (!stdin.write(buf)) {
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      stdin.once('drain', finish);
+      enc.once('exit', finish);
+      setTimeout(finish, 500).unref?.();
+    });
+  }
+}
+
+function promoteNext(state: PlaylistState): void {
+  const next = state.next;
+  if (!next) return;
+  state.next = null;
+  state.current = next;
+  state.currentTitle = next.track.title ?? null;
+  // Короткое нарастание в начале трека (после паузы/переключения).
+  state.fadeIn = { totalBytes: Math.round(PCM_FRAME_BYTES * 0.35), doneBytes: 0 };
+  logger.info(`[radio] плейлист: играет «${state.currentTitle ?? '?'}» (${next.track.source ?? '?'})`);
+}
+
+/** Главный цикл станции: готовит треки и отдаёт PCM в энкодер в темпе реального времени. */
+async function pumpPlaylist(station: Station, binary: string): Promise<void> {
+  const state = station.playlist;
+  if (!state) return;
+
+  let credit = PCM_FRAME_BYTES * 0.8; // стартовый запас ~0.8 с, чтобы плеер сразу начал играть
+  let lastTick = Date.now();
+
+  while (!station.removed) {
+    if (station.clients.size === 0 && station.waiting.size === 0) break;
+
+    const now = Date.now();
+    if (state.paused) {
+      credit = 0;
+      lastTick = now;
+      await sleep(40);
+      continue;
+    }
+
+    // Держим энкодер живым (если упал — поднимаем заново).
+    if (!state.encoder) ensureEncoder(station, binary);
+
+    // Админ переключил трек / нажал «sample»: выбрасываем заготовку и готовим новое.
+    if ((state.jump || state.forceJingle) && state.next) {
+      stopDecoder(state.next);
+      state.next = null;
+    }
+
+    // Следующий трек готовим заранее — переход будет плавным и без паузы.
+    if (!state.next && !state.preparing) {
+      state.preparing = true;
+      void prepareNextTrack(station, binary).finally(() => {
+        state.preparing = false;
       });
-  }, 1200).unref?.();
+    }
+
+    // Возобновляем декодеры, если их буфер освободился.
+    for (const decoder of [state.current, state.next]) {
+      if (decoder && decoder.proc.stdout?.isPaused() && decoder.queue.available < PCM_MAX_QUEUE_BYTES * 0.5) {
+        decoder.proc.stdout.resume();
+      }
+    }
+
+    credit += ((now - lastTick) / 1000) * PCM_FRAME_BYTES;
+    lastTick = now;
+    if (credit > PCM_FRAME_BYTES * 0.35) credit = PCM_FRAME_BYTES * 0.35;
+
+    if (!state.current) {
+      if (state.next && state.next.queue.available >= PCM_FRAME_BYTES * 0.15) {
+        promoteNext(state);
+        continue;
+      }
+      await sleep(10);
+      continue;
+    }
+
+    if (credit < PCM_CHUNK_BYTES) {
+      await sleep(10);
+      continue;
+    }
+
+    const cur = state.current;
+    const urgent = state.jump !== null || state.forceJingle;
+
+    // Пора начинать кроссфейд?
+    if (!state.xfade && state.next) {
+      const next = state.next;
+      const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.15;
+      const nearEnd = cur.ended && cur.queue.available <= XFADE_BYTES;
+      const wantXfade = urgent || nearEnd || cur.queue.available <= XFADE_BYTES;
+      if (nextReady && wantXfade) {
+        const wanted = urgent ? URGENT_XFADE_BYTES : XFADE_BYTES;
+        const totalBytes = Math.max(
+          Math.round(PCM_FRAME_BYTES * 0.4),
+          Math.min(wanted, Math.max(cur.queue.available, Math.round(PCM_FRAME_BYTES * 0.3))),
+        );
+        state.xfade = { next, totalBytes, doneBytes: 0 };
+        state.fadeIn = null;
+      }
+    }
+
+    let out: Buffer;
+    if (state.xfade) {
+      const xfade = state.xfade;
+      out = mixCrossfade(cur, xfade);
+      if (xfade.doneBytes >= xfade.totalBytes) {
+        const finished = xfade.next;
+        state.xfade = null;
+        stopDecoder(cur);
+        state.current = finished;
+        state.next = null;
+        state.currentTitle = finished.track.title ?? null;
+        logger.info(`[radio] плейлист: кроссфейд → «${state.currentTitle ?? '?'}» (${finished.track.source ?? '?'})`);
+      }
+    } else {
+      const chunk = cur.queue.take(PCM_CHUNK_BYTES);
+      if (chunk === null) {
+        if (cur.ended) {
+          stopDecoder(cur);
+          state.current = null;
+          credit = Math.min(credit, PCM_CHUNK_BYTES);
+          continue;
+        }
+        out = Buffer.alloc(PCM_CHUNK_BYTES);
+      } else {
+        out = padPcm(chunk);
+      }
+    }
+
+    // Короткое нарастание после старта/переключения.
+    if (state.fadeIn) {
+      const fade = state.fadeIn;
+      out = applyRampIn(out, fade);
+      if (fade.doneBytes >= fade.totalBytes) state.fadeIn = null;
+    }
+
+    if (state.volume < 0.999) out = scalePcm(out, state.volume);
+
+    credit -= PCM_CHUNK_BYTES;
+    await writePcm(state, out);
+  }
+}
+
+/** Нарастание громкости от 0 до 1 на отрезке fade.totalBytes. */
+function applyRampIn(buf: Buffer, fade: { totalBytes: number; doneBytes: number }): Buffer {
+  const out = Buffer.allocUnsafe(buf.length);
+  for (let off = 0; off + 3 < buf.length; off += 4) {
+    const pos = Math.min(1, (fade.doneBytes + off) / Math.max(1, fade.totalBytes));
+    const gain = pos;
+    for (const delta of [0, 2]) {
+      let v = Math.round(buf.readInt16LE(off + delta) * gain);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      out.writeInt16LE(v, off + delta);
+    }
+  }
+  fade.doneBytes += buf.length;
+  return out;
 }
 
 async function runPlaylistStation(station: Station): Promise<void> {
@@ -1260,66 +1642,8 @@ async function runPlaylistStation(station: Station): Promise<void> {
 
   try {
     const binary = await resolveFfmpeg();
-
-    while (!station.removed) {
-      if (station.clients.size === 0 && station.waiting.size === 0) break;
-
-      // Манифест перечитываем, только когда устарел: при переключении трек уже
-      // есть в загруженном списке, лишний запрос к сайту только добавляет задержки.
-      const needRefresh = state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS;
-      if (needRefresh) {
-        try {
-          const manifest = await fetchPlaylistManifest(state.token);
-          state.tracks = manifest.tracks;
-          state.fetchedAt = Date.now();
-          // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
-          if (manifest.live && manifest.live.seq > state.liveSeq) {
-            state.liveSeq = manifest.live.seq;
-            state.jump = manifest.live.track ? { trackId: manifest.live.track, seq: manifest.live.seq } : null;
-          }
-          if (state.index >= state.tracks.length) state.index = 0;
-        } catch (error) {
-          if (state.tracks.length === 0) throw error;
-          // Манифест временно недоступен — доигрываем тем, что уже загрузили.
-          state.fetchedAt = Date.now();
-        }
-      }
-
-      let track: PlaylistTrack | undefined;
-      if (state.jump) {
-        const target = state.jump.trackId;
-        state.jump = null;
-        let found = state.tracks.findIndex((item) => item.id === target);
-        if (found < 0) {
-          // Трек только что добавили в плейлист — перечитываем манифест.
-          try {
-            const manifest = await fetchPlaylistManifest(state.token);
-            state.tracks = manifest.tracks;
-            state.fetchedAt = Date.now();
-            found = state.tracks.findIndex((item) => item.id === target);
-          } catch {
-            // не получилось — пойдём по очереди
-          }
-        }
-        if (found >= 0) {
-          track = state.tracks[found];
-          state.index = (found + 1) % state.tracks.length;
-        }
-      }
-      if (!track) {
-        track = state.tracks[state.index % state.tracks.length];
-        state.index = (state.index + 1) % state.tracks.length;
-      }
-      if (!track) continue;
-
-      prefetchNextTrack(state);
-      const played = await playPlaylistTrack(station, binary, track);
-      if (station.removed) break;
-      // Пока играл трек, админ нажал «в эфир» — сразу переходим к выбранному.
-      if (state.jump) continue;
-      if (station.clients.size === 0 && station.waiting.size === 0) break;
-      if (!played) await new Promise((resolve) => setTimeout(resolve, TRACK_FAIL_DELAY_MS));
-    }
+    ensureEncoder(station, binary);
+    await pumpPlaylist(station, binary);
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     station.lastError = text;
@@ -1328,6 +1652,27 @@ async function runPlaylistStation(station: Station): Promise<void> {
       failWaiting(station, error);
     }
   } finally {
+    // Останавливаем всё, что осталось от этого запуска, до снятия флага running.
+    if (state.current) {
+      stopDecoder(state.current);
+      state.current = null;
+    }
+    if (state.next) {
+      stopDecoder(state.next);
+      state.next = null;
+    }
+    state.xfade = null;
+    state.fadeIn = null;
+    if (state.encoder) {
+      const enc = state.encoder;
+      state.encoder = null;
+      if (station.proc === enc) station.proc = null;
+      try {
+        enc.kill('SIGKILL');
+      } catch {
+        // уже остановлен
+      }
+    }
     state.running = false;
     if (!station.removed && station.clients.size === 0 && station.waiting.size === 0) {
       scheduleStop(station);
@@ -1335,7 +1680,7 @@ async function runPlaylistStation(station: Station): Promise<void> {
   }
 }
 
-/** Прямой эфир: команда с сайта «переключить трек» — применяется мгновенно. */
+/** Прямой эфир: команды с сайта — переключение трека, sample, пауза, громкость. */
 function handlePlaylistControl(req: Request, res: Response): void {
   if (String(req.params.key ?? '') !== RADIO_KEY) {
     sendText(res, 404, 'Not found');
@@ -1350,19 +1695,34 @@ function handlePlaylistControl(req: Request, res: Response): void {
 
   const track = (queryString(req.query.track) ?? '').trim();
   const seq = Number(queryString(req.query.seq) ?? 0) || 0;
+  const sample = queryString(req.query.sample) === '1';
+  const pauseParam = queryString(req.query.pause);
+  const volumeParam = queryString(req.query.volume);
 
   let matched = 0;
   for (const station of stations.values()) {
     const state = station.playlist;
     if (!state || state.playlistId !== playlistId) continue;
     matched++;
+
+    if (pauseParam !== undefined) {
+      state.paused = pauseParam === '1';
+    }
+    if (volumeParam !== undefined) {
+      const value = Number(volumeParam);
+      if (Number.isFinite(value)) state.volume = Math.max(0, Math.min(1, value / 100));
+    }
+
+    if (sample) {
+      // Внезапный sample: джингл играет сразу, после него — следующий трек.
+      state.forceJingle = true;
+      continue;
+    }
+    if (pauseParam !== undefined || volumeParam !== undefined) continue;
+
     state.liveSeq = seq;
     if (track !== '') {
       state.jump = { trackId: track, seq };
-      // Обрываем текущий трек: цикл станции сразу возьмёт выбранный из манифеста.
-      state.interrupted = true;
-      state.trackAbort?.abort();
-      station.proc?.kill('SIGKILL');
     } else {
       // Авто-режим: доигрываем текущий, дальше — по кругу.
       state.jump = null;
@@ -1407,6 +1767,17 @@ function handlePlaylistStream(req: Request, res: Response): void {
     currentTitle: null,
     trackAbort: null,
     interrupted: false,
+    jingle: null,
+    sinceJingle: 0,
+    forceJingle: false,
+    current: null,
+    next: null,
+    preparing: false,
+    xfade: null,
+    fadeIn: null,
+    paused: false,
+    volume: 1,
+    encoder: null,
   });
 
   if (station.stopTimer) {
@@ -1463,6 +1834,9 @@ radioRouter.get('/:key/status', (req, res) => {
             liveSeq: station.playlist.liveSeq,
             current: station.playlist.currentTitle,
             jump: station.playlist.jump?.trackId ?? null,
+            paused: station.playlist.paused,
+            volume: station.playlist.volume,
+            sinceJingle: station.playlist.sinceJingle,
           }
         : null,
     })),
