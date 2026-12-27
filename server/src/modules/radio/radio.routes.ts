@@ -424,6 +424,50 @@ function sendText(res: Response, status: number, text: string): void {
   res.status(status).type('text/plain; charset=utf-8').send(text);
 }
 
+/**
+ * Отдаёт MP3-кадры из stdout ffmpeg в темпе реального времени.
+ *
+ * ffmpeg кодирует в десятки раз быстрее реального времени. Без паузы плееры
+ * (браузер, мод) мгновенно забирают весь трек в свой буфер и потом играют его
+ * минутами — из-за этого переключение трека в эфире слышно только после того,
+ * как буфер доиграет. Здесь поток притормаживается под битрейт станции:
+ * слушатель получает ровно столько, сколько проигрывает, поэтому смена трека
+ * слышна почти сразу. Небольшой стартовый запас (1.5 с) даёт плееру сразу
+ * начать воспроизведение без заиканий.
+ */
+async function paceStdout(
+  stream: Readable,
+  bitrate: string,
+  isStopped: () => boolean,
+  onChunk: (chunk: Buffer) => void,
+): Promise<void> {
+  const bytesPerSec = (Number(bitrate) * 1000) / 8;
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    for await (const raw of stream) {
+      if (isStopped()) break;
+      onChunk(raw as Buffer);
+    }
+    return;
+  }
+
+  const burstMs = 1500;
+  let sent = 0;
+  let startedAt = 0;
+  for await (const raw of stream) {
+    if (isStopped()) break;
+    const chunk = raw as Buffer;
+    if (startedAt === 0) startedAt = Date.now();
+    sent += chunk.length;
+    const dueAt = startedAt + (sent / bytesPerSec) * 1000 - burstMs;
+    const wait = dueAt - Date.now();
+    if (wait > 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, wait));
+      if (isStopped()) break;
+    }
+    onChunk(chunk);
+  }
+}
+
 function writeStreamHead(res: Response, bitrate: string): void {
   if (res.headersSent || res.destroyed) return;
 
@@ -663,7 +707,11 @@ async function launchFfmpeg(station: Station, binary: string, proxyPort: number)
   }, START_TIMEOUT_MS);
   station.startTimer.unref?.();
 
-  proc.stdout?.on('data', (chunk: Buffer) => {
+  let stationStopped = false;
+  proc.on('exit', () => {
+    stationStopped = true;
+  });
+  const onStdoutChunk = (chunk: Buffer): void => {
     if (chunk.length === 0 || station.removed) return;
 
     if (station.startTimer) {
@@ -706,7 +754,18 @@ async function launchFfmpeg(station: Station, binary: string, proxyPort: number)
     if (station.clients.size === 0 && station.waiting.size === 0) {
       scheduleStop(station);
     }
-  });
+  };
+
+  if (proc.stdout) {
+    void paceStdout(
+      proc.stdout,
+      station.bitrate,
+      () => stationStopped || station.removed || station.proc !== proc,
+      onStdoutChunk,
+    ).catch(() => {
+      // поток закрылся — штатное завершение ffmpeg
+    });
+  }
 
   proc.on('error', (error) => {
     stderrTail = `${stderrTail} ${error.message}`;
@@ -1096,10 +1155,23 @@ async function playPlaylistTrack(station: Station, binary: string, track: Playli
   });
 
   let produced = false;
-  proc.stdout?.on('data', (chunk: Buffer) => {
-    produced = true;
-    broadcastPlaylistChunk(station, chunk);
+  let trackStopped = false;
+  proc.on('exit', () => {
+    trackStopped = true;
   });
+  if (proc.stdout) {
+    void paceStdout(
+      proc.stdout,
+      station.bitrate,
+      () => trackStopped || station.removed,
+      (chunk: Buffer) => {
+        produced = true;
+        broadcastPlaylistChunk(station, chunk);
+      },
+    ).catch(() => {
+      // поток закрылся — штатное завершение трека
+    });
+  }
 
   const startTimer = setTimeout(() => {
     if (!produced) proc.kill('SIGKILL');
