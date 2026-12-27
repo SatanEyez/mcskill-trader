@@ -2282,8 +2282,6 @@ radioRouter.get('/:key/status', (req, res) => {
             sinceAd: station.playlist.sinceAd,
             jingleEvery: station.playlist.jingle?.every ?? null,
             adEvery: station.playlist.ad?.every ?? null,
-            jingleEvery: station.playlist.jingle?.every ?? null,
-            adEvery: station.playlist.ad?.every ?? null,
           }
         : null,
     })),
