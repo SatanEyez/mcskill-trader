@@ -2072,6 +2072,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const eqParam = queryString(req.query.eq);
   const gainsParam = queryString(req.query.g);
   const seekParam = queryString(req.query.seek);
+  const clipsParam = queryString(req.query.clips);
 
   let matched = 0;
   for (const station of stations.values()) {
@@ -2113,6 +2114,17 @@ function handlePlaylistControl(req: Request, res: Response): void {
       continue;
     }
 
+    if (clipsParam !== undefined) {
+      // Частота авто-клипов: «сэмпл,реклама» — каждые N и M треков (0 — выключено).
+      const parts = clipsParam.split(',').map((value) => Number(value));
+      if (parts.length === 2 && parts.every((value) => Number.isFinite(value))) {
+        const jingleEvery = Math.max(0, Math.min(50, Math.round(parts[0] ?? 0)));
+        const adEvery = Math.max(0, Math.min(50, Math.round(parts[1] ?? 0)));
+        if (state.jingle) state.jingle = { ...state.jingle, every: jingleEvery };
+        if (state.ad) state.ad = { ...state.ad, every: adEvery };
+      }
+    }
+
     if (sample) {
       // Внезапный sample: джингл играет сразу, после него — следующий трек.
       state.forceJingle = true;
@@ -2125,7 +2137,14 @@ function handlePlaylistControl(req: Request, res: Response): void {
       state.urgent = true;
       continue;
     }
-    if (pauseParam !== undefined || volumeParam !== undefined || eqParam !== undefined) continue;
+    if (
+      pauseParam !== undefined
+      || volumeParam !== undefined
+      || eqParam !== undefined
+      || clipsParam !== undefined
+    ) {
+      continue;
+    }
 
     state.liveSeq = seq;
     if (track !== '') {
@@ -2261,6 +2280,10 @@ radioRouter.get('/:key/status', (req, res) => {
             duration: station.playlist.currentDuration,
             sinceJingle: station.playlist.sinceJingle,
             sinceAd: station.playlist.sinceAd,
+            jingleEvery: station.playlist.jingle?.every ?? null,
+            adEvery: station.playlist.ad?.every ?? null,
+            jingleEvery: station.playlist.jingle?.every ?? null,
+            adEvery: station.playlist.ad?.every ?? null,
           }
         : null,
     })),
