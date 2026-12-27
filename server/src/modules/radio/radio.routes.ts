@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Router, type Request, type Response } from 'express';
+import { isProduction } from '../../config/env.js';
 import { logger } from '../../utils/logger.js';
 
 /**
@@ -67,6 +68,26 @@ interface Station {
 
 const stations = new Map<string, Station>();
 let ffmpegPromise: Promise<string> | null = null;
+
+/**
+ * Render засыпает после 15 минут без входящих запросов, а холодный старт дольше
+ * таймаута мода. Основной будильник — GitHub Actions (radio-keepalive.yml), но
+ * его cron может задерживаться, поэтому в продакшене сервис ещё и сам раз в
+ * 10 минут дёргает свой /api/health.
+ */
+const SELF_PING_INTERVAL_MS = 10 * 60_000;
+const SELF_PING_URL = 'https://mcskill-trader.onrender.com/api/health';
+
+if (isProduction) {
+  const selfPing = setInterval(() => {
+    void fetch(SELF_PING_URL)
+      .then((response) => response.arrayBuffer())
+      .catch(() => {
+        // сеть недоступна — следующий пинг через 10 минут
+      });
+  }, SELF_PING_INTERVAL_MS);
+  selfPing.unref?.();
+}
 
 function queryString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
