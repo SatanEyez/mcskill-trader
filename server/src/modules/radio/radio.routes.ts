@@ -1079,8 +1079,11 @@ const PCM_CHANNELS = 2;
 const PCM_FRAME_BYTES = PCM_RATE * PCM_CHANNELS * 2; // байт PCM в секунду
 const PCM_CHUNK_BYTES = 4096; // ~23 мс
 const PCM_MAX_QUEUE_BYTES = Math.round(PCM_FRAME_BYTES * 3.5);
-const XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 2.5); // кроссфейд 2.5 с
-const URGENT_XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 1.2);
+const XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 2.5); // кроссфейд между песнями, 2.5 с
+const URGENT_XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 1.2); // ручное переключение / sample, 1.2 с
+// Джингл короткий (~10 с), поэтому в него/из него переходим быстро — 0.8 с,
+// чтобы не «съедать» начало и конец семпла.
+const JINGLE_XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 0.8);
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -1575,9 +1578,11 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     if (!state.xfade && state.next) {
       const next = state.next;
       const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.15;
-      const nearEnd = cur.ended && cur.queue.available <= XFADE_BYTES;
+      const touchesJingle = cur.track.source === 'jingle' || next.track.source === 'jingle';
+      const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : XFADE_BYTES;
+      const nearEnd = cur.ended && cur.queue.available <= normalXfade;
       if (nextReady && (urgent || nearEnd)) {
-        const wanted = urgent ? URGENT_XFADE_BYTES : XFADE_BYTES;
+        const wanted = urgent ? URGENT_XFADE_BYTES : normalXfade;
         const totalBytes = Math.max(
           Math.round(PCM_FRAME_BYTES * 0.4),
           Math.min(wanted, Math.max(cur.queue.available, Math.round(PCM_FRAME_BYTES * 0.3))),
