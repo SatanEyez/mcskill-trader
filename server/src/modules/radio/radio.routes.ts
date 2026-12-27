@@ -49,6 +49,8 @@ interface Station {
   started: boolean;
   frames: number;
   failures: number;
+  /** Последняя причина сбоя — видна в /status, чтобы не лезть в логи Render. */
+  lastError: string;
   launchedAt: number;
   stopTimer: NodeJS.Timeout | null;
   restartTimer: NodeJS.Timeout | null;
@@ -203,10 +205,12 @@ function scheduleStop(station: Station): void {
 }
 
 function failWaiting(station: Station, reason: unknown): void {
-  logger.error(
-    '[radio] поток недоступен:',
-    reason instanceof Error ? reason.message : String(reason),
-  );
+  const text = reason instanceof Error ? reason.message : String(reason);
+  station.lastError = text;
+  logger.error('[radio] поток недоступен:', text);
+
+  // Следующий слушатель начинает попытки с чистого листа, а не падает сразу.
+  station.failures = 0;
 
   for (const waiting of station.waiting) {
     sendText(waiting, 502, 'Radio stream is not available');
@@ -311,6 +315,7 @@ function launchFfmpeg(station: Station, binary: string): void {
     if (!station.started) {
       station.started = true;
       station.failures = 0;
+      station.lastError = '';
 
       for (const waiting of station.waiting) {
         station.clients.add(waiting);
@@ -346,6 +351,7 @@ function launchFfmpeg(station: Station, binary: string): void {
 
   proc.on('error', (error) => {
     stderrTail = `${stderrTail} ${error.message}`;
+    station.lastError = error.message;
   });
 
   proc.on('exit', (code, signal) => {
@@ -360,10 +366,12 @@ function launchFfmpeg(station: Station, binary: string): void {
     const tail = stderrTail.trim();
     if (!wasStarted) {
       station.failures += 1;
+      station.lastError = `ffmpeg exit ${String(code)}/${String(signal)}${tail ? `: ${tail}` : ''}`;
       logger.warn(
         `[radio] ffmpeg завершился до старта (код ${String(code)}, сигнал ${String(signal)})${tail ? `: ${tail}` : ''}`,
       );
     } else if (tail) {
+      station.lastError = tail;
       logger.warn(`[radio] ffmpeg: ${tail}`);
     }
 
@@ -435,6 +443,7 @@ function getStation(key: string, upstream: string, bitrate: string): Station {
     started: false,
     frames: 0,
     failures: 0,
+    lastError: '',
     launchedAt: 0,
     stopTimer: null,
     restartTimer: null,
@@ -509,6 +518,7 @@ radioRouter.get('/:key/status', (req, res) => {
       waiting: station.waiting.size,
       started: station.started,
       frames: station.frames,
+      lastError: station.lastError || null,
       uptimeMs: station.launchedAt > 0 ? Date.now() - station.launchedAt : 0,
     })),
   });
