@@ -1559,13 +1559,14 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
     const cur = state.current;
     const urgent = state.jump !== null || state.forceJingle;
 
-    // Пора начинать кроссфейд?
+    // Пора начинать кроссфейд? Обычный — только когда декодер текущего трека
+    // уже дочитал его до конца (осталось ≤ 2.5 с в буфере); срочный (переключение
+    // или sample) — сразу, как только готов следующий трек.
     if (!state.xfade && state.next) {
       const next = state.next;
       const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.15;
       const nearEnd = cur.ended && cur.queue.available <= XFADE_BYTES;
-      const wantXfade = urgent || nearEnd || cur.queue.available <= XFADE_BYTES;
-      if (nextReady && wantXfade) {
+      if (nextReady && (urgent || nearEnd)) {
         const wanted = urgent ? URGENT_XFADE_BYTES : XFADE_BYTES;
         const totalBytes = Math.max(
           Math.round(PCM_FRAME_BYTES * 0.4),
