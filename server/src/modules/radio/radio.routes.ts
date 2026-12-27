@@ -1298,6 +1298,8 @@ interface PcmDecoder {
   duration: number;
   /** Источник звука — чтобы перемотать трек без повторного резолва. */
   source: DecoderSource;
+  /** Сколько PCM-байт в начале нужно отбросить (перемотка). */
+  skipBytes: number;
 }
 
 /** Дополняет PCM-чанк тишиной до размера PCM_CHUNK_BYTES. */
@@ -1443,10 +1445,11 @@ async function startDecoder(
     }
   }
 
-  // Перемотка: для HLS пропускаем сегменты до нужной секунды и добираем остаток
-  // через -ss; для файла/потока просто отдаём ffmpeg -ss (декодирует и отбросит).
+  // Перемотка: для HLS пропускаем сегменты до нужной секунды, а остаток
+  // (и всё для файла/потока) отбрасываем уже по PCM — так не зависим от
+  // того, как ffmpeg трактует -ss на не-перематываемом входе из pipe.
   let startIndex = 0;
-  let seekSeconds = offset;
+  let skipSeconds = offset;
   let hlsPlaylist: HlsPlaylist | null = null;
   if (source.kind === 'hls') {
     hlsPlaylist = source.playlist;
@@ -1462,9 +1465,7 @@ async function startDecoder(
           break;
         }
       }
-      // fMP4-сегменты несут абсолютные метки времени — -ss от начала трека;
-      // mp3/adts-сегменты нумеруются с нуля — -ss от начала сегмента.
-      seekSeconds = hlsPlaylist.isFmp4 ? offset : Math.max(0, offset - passed);
+      skipSeconds = Math.max(0, offset - passed);
     }
   }
 
@@ -1477,7 +1478,6 @@ async function startDecoder(
     ...(hlsPlaylist?.isFmp4 ? ['-f', 'mp4'] : []),
     '-i',
     'pipe:0',
-    ...(seekSeconds > 0.05 ? ['-ss', seekSeconds.toFixed(3)] : []),
     '-vn',
     '-ac',
     '2',
@@ -1504,6 +1504,7 @@ async function startDecoder(
     abort,
     duration,
     source,
+    skipBytes: Math.round(skipSeconds * PCM_FRAME_BYTES),
   };
 
   proc.stdin?.on('error', () => {
@@ -1514,7 +1515,17 @@ async function startDecoder(
     const text = chunk.toString('utf8').trim();
     if (text) logger.warn(`[radio] плейлист, «${label}»: ${text.slice(-200)}`);
   });
-  proc.stdout?.on('data', (chunk: Buffer) => {
+  proc.stdout?.on('data', (rawChunk: Buffer) => {
+    let chunk = rawChunk;
+    // Отбрасываем начало PCM при перемотке (кратно кадру 4 байта).
+    if (decoder.skipBytes > 0) {
+      if (chunk.length <= decoder.skipBytes) {
+        decoder.skipBytes -= chunk.length;
+        return;
+      }
+      chunk = chunk.subarray(decoder.skipBytes);
+      decoder.skipBytes = 0;
+    }
     decoder.queue.push(chunk);
     if (decoder.queue.available > PCM_MAX_QUEUE_BYTES) proc.stdout?.pause();
   });
