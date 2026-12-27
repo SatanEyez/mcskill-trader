@@ -35,7 +35,13 @@ const FFMPEG_VERSION = 'b6.1.1';
 const FFMPEG_URL = `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_VERSION}/ffmpeg-linux-x64.gz`;
 
 /** Источники, которые разрешено перекодировать (чтобы эндпоинт не стал открытым прокси). */
-const ALLOWED_HOSTS = ['hostingradio.ru', 'radiorecord.ru'] as const;
+const ALLOWED_HOSTS = [
+  'hostingradio.ru',
+  'radiorecord.ru',
+  // CDN SoundCloud: подписанные HLS-потоки треков из каталога музыки.
+  'sndcdn.com',
+  'soundcloud.cloud',
+] as const;
 const BITRATES = ['64', '96', '128', '160', '192'] as const;
 const DEFAULT_BITRATE = '128';
 
