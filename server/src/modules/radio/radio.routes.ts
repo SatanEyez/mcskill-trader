@@ -1849,6 +1849,7 @@ radioRouter.get('/:key/status', (req, res) => {
             playlistId: station.playlist.playlistId,
             liveSeq: station.playlist.liveSeq,
             current: station.playlist.currentTitle,
+            currentId: station.playlist.current?.track.id ?? null,
             jump: station.playlist.jump?.trackId ?? null,
             paused: station.playlist.paused,
             volume: station.playlist.volume,
