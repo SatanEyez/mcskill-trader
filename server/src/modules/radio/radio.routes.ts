@@ -2321,9 +2321,15 @@ radioRouter.get('/:key/status', (req, res) => {
     return;
   }
 
+  // ?p=<playlistId> — отдаём только станцию этого плейлиста: пульт диджея
+  // опрашивает статус каждые 1.5 с, лишние станции в ответе ему не нужны.
+  const filterPlaylist = (queryString(req.query.p) ?? '').trim();
+
   const base = {
     ok: true,
-    stations: [...stations.values()].map((station) => ({
+    stations: [...stations.values()]
+      .filter((station) => filterPlaylist === '' || station.playlist?.playlistId === filterPlaylist)
+      .map((station) => ({
       bitrate: station.bitrate,
       upstream: station.upstream,
       clients: station.clients.size,
