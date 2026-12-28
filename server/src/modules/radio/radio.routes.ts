@@ -46,6 +46,8 @@ const BITRATES = ['64', '96', '128', '160', '192'] as const;
 const DEFAULT_BITRATE = '128';
 
 const IDLE_STOP_MS = 15_000;
+/** LIVE-слоты (/live, /warp) держим тёплыми дольше: ссылка должна играть мгновенно. */
+const SLOT_IDLE_STOP_MS = 5 * 60_000;
 const RESTART_DELAY_MS = 1_500;
 const MAX_START_FAILURES = 3;
 const SLOW_CLIENT_LIMIT = 1_500_000;
@@ -600,12 +602,13 @@ function scheduleStop(station: Station): void {
   if (station.clients.size > 0 || station.waiting.size > 0) return;
   if (station.stopTimer) return;
 
+  const idleDelay = station.playlist && station.playlist.slot > 0 ? SLOT_IDLE_STOP_MS : IDLE_STOP_MS;
   station.stopTimer = setTimeout(() => {
     station.stopTimer = null;
     if (station.clients.size === 0 && station.waiting.size === 0) {
       dropStation(station);
     }
-  }, IDLE_STOP_MS);
+  }, idleDelay);
   station.stopTimer.unref?.();
 }
 
@@ -2163,6 +2166,16 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const mixParam = queryString(req.query.mix);
   const slotParam = Number(queryString(req.query.slot) ?? 0) || 0;
 
+  // Команда для LIVE-слота: если станция слота ещё не запущена (нет слушателей),
+  // поднимаем её сразу — эфир идёт в фоне, и ссылка зазвучит мгновенно при подключении.
+  if (slotParam > 0) {
+    const slotStation = ensureSlotStation(slotParam);
+    if (!slotStation.started && !slotStation.playlist?.running) {
+      void runPlaylistStation(slotStation);
+      scheduleStop(slotStation);
+    }
+  }
+
   let matched = 0;
   for (const station of stations.values()) {
     const state = station.playlist;
@@ -2346,28 +2359,15 @@ function handlePlaylistStream(req: Request, res: Response): void {
   void runPlaylistStation(station);
 }
 
-/** LIVE-слот (/live, /warp): один поток, который сам следует за выбранным плейлистом. */
-function handleSlotStream(req: Request, res: Response): void {
-  if (String(req.params.key ?? '') !== RADIO_KEY) {
-    sendText(res, 404, 'Not found');
-    return;
-  }
-
-  const bitrate = parseBitrate(queryString(req.query.b));
-  const slot = Number(queryString(req.query.slot) ?? 1) === 2 ? 2 : 1;
-
-  if (req.method === 'HEAD') {
-    writeStreamHead(res, bitrate);
-    res.end();
-    return;
-  }
-
-  const token = slot === 2 ? 'warp' : 'live';
-  const stationKey = `slot|${bitrate}|${slot}`;
-  const station = getStation(stationKey, `slot:${slot}`, bitrate, {
+/** Создаёт (или находит) станцию LIVE-слота: один поток на слот /live или /warp. */
+function ensureSlotStation(slot: number, bitrate = '128'): Station {
+  const safeSlot = slot === 2 ? 2 : 1;
+  const token = safeSlot === 2 ? 'warp' : 'live';
+  const stationKey = `slot|${bitrate}|${safeSlot}`;
+  return getStation(stationKey, `slot:${safeSlot}`, bitrate, {
     token,
     playlistId: null,
-    slot,
+    slot: safeSlot,
     tracks: [],
     index: 0,
     fetchedAt: 0,
@@ -2402,6 +2402,25 @@ function handleSlotStream(req: Request, res: Response): void {
     seekRequest: null,
     encoder: null,
   });
+}
+
+/** LIVE-слот (/live, /warp): один поток, который сам следует за выбранным плейлистом. */
+function handleSlotStream(req: Request, res: Response): void {
+  if (String(req.params.key ?? '') !== RADIO_KEY) {
+    sendText(res, 404, 'Not found');
+    return;
+  }
+
+  const bitrate = parseBitrate(queryString(req.query.b));
+  const slot = Number(queryString(req.query.slot) ?? 1) === 2 ? 2 : 1;
+
+  if (req.method === 'HEAD') {
+    writeStreamHead(res, bitrate);
+    res.end();
+    return;
+  }
+
+  const station = ensureSlotStation(slot, bitrate);
 
   if (station.stopTimer) {
     clearTimeout(station.stopTimer);
