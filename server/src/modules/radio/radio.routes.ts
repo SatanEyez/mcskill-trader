@@ -1323,6 +1323,7 @@ class PcmQueue {
     this.chunks = [];
     this.offset = 0;
     this.available = 0;
+    this.carry = Buffer.alloc(0);
   }
 }
 
@@ -1617,7 +1618,8 @@ async function startDecoder(
     abort,
     duration,
     source,
-    skipBytes: Math.round(skipSeconds * PCM_FRAME_BYTES),
+    // Кратно кадру PCM (4 байта): иначе после перемотки поток сдвигается на 1–3 байта и звук превращается в шипение.
+    skipBytes: Math.round((skipSeconds * PCM_FRAME_BYTES) / 4) * 4,
   };
 
   proc.stdin?.on('error', () => {
