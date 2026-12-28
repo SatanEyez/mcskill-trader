@@ -1906,8 +1906,15 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
   let credit = PCM_FRAME_BYTES * 0.8; // стартовый запас ~0.8 с, чтобы плеер сразу начал играть
   let lastTick = Date.now();
 
+  // LIVE-слоты (/live, /warp) продолжают играть в фоне без слушателей, пока
+  // станция «тёплая» (stopTimer): так ссылка зазвучит мгновенно при подключении,
+  // а пульт диджея видит реальную позицию эфира.
+  const keepWarm = state.slot > 0;
   while (!station.removed) {
-    if (station.clients.size === 0 && station.waiting.size === 0) break;
+    if (!keepWarm && station.clients.size === 0 && station.waiting.size === 0) break;
+    if (keepWarm && station.clients.size === 0 && station.waiting.size === 0 && !station.stopTimer) {
+      scheduleStop(station);
+    }
 
     // Перемотка текущего трека: перезапускаем его декодер с нужной секунды.
     if (state.seekRequest !== null) {
