@@ -138,8 +138,12 @@ interface PlaylistState {
   next: PcmDecoder | null;
   /** Идёт подготовка следующего трека. */
   preparing: boolean;
-  /** DJ-микс: длительность смешивания треков на стыке, сек (0 — обычные переходы). */
+  /** Режим «Микс» (1 — случайный порядок и случайное переключение, 0 — по порядку). */
   mixSeconds: number;
+  /** Мешок перемешивания: id треков, ещё не сыгранных в текущем круге микса. */
+  shuffleBag: string[];
+  /** Последний сыгранный трек (чтобы микс не повторял его сразу). */
+  lastTrackId: string | null;
   /** Активный кроссфейд между текущим и следующим треком. */
   xfade: { next: PcmDecoder; totalBytes: number; doneBytes: number } | null;
   /** Короткое нарастание громкости в начале трека. */
@@ -1062,7 +1066,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
     live,
     jingle: clipConfig(data.jingle),
     ad: clipConfig(data.ad),
-    mixSeconds: Math.max(0, Math.min(10, Number(data.mix_seconds) || 0)),
+    mixSeconds: Number(data.mix_seconds) > 0 ? 1 : 0,
   };
 }
 
@@ -1432,7 +1436,14 @@ function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
       // только после того, как треки доиграют до конца сами (авто-смена).
       state.sinceJingle = 1;
       state.sinceAd = 1;
-      return state.tracks[found] ?? null;
+      const chosen = state.tracks[found] ?? null;
+      if (chosen?.id) {
+        // В миксе убираем выбранный трек из мешка — он не выпадет повторно,
+        // пока не будут сыграны остальные.
+        state.lastTrackId = chosen.id;
+        state.shuffleBag = state.shuffleBag.filter((id) => id !== chosen.id);
+      }
+      return chosen;
     }
   }
 
@@ -1456,8 +1467,41 @@ function pickNextTrack(state: PlaylistState): PlaylistTrack | null {
   }
 
   if (state.tracks.length === 0) return null;
-  const track = state.tracks[state.index % state.tracks.length] ?? null;
-  state.index = (state.index + 1) % state.tracks.length;
+
+  let track: PlaylistTrack | null = null;
+  if (state.mixSeconds > 0) {
+    // Режим «Микс»: треки идут в случайном порядке. Мешок перемешивания:
+    // пока не сыграны все треки, повторов нет; затем мешок тасуется заново,
+    // а последний сыгранный трек не ставится первым в новом круге.
+    state.shuffleBag = state.shuffleBag.filter((id) => state.tracks.some((item) => item.id === id));
+    if (state.shuffleBag.length === 0) {
+      const ids = state.tracks.map((item) => item.id ?? '').filter((id) => id !== '');
+      for (let i = ids.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = ids[i] as string;
+        ids[i] = ids[j] as string;
+        ids[j] = tmp;
+      }
+      if (ids.length > 1 && ids[ids.length - 1] === state.lastTrackId) {
+        const first = ids[0] as string;
+        ids[0] = ids[ids.length - 1] as string;
+        ids[ids.length - 1] = first;
+      }
+      state.shuffleBag = ids;
+    }
+    const pickId = state.shuffleBag.pop();
+    track = pickId ? state.tracks.find((item) => item.id === pickId) ?? null : null;
+    if (track === null) {
+      track = state.tracks[state.index % state.tracks.length] ?? null;
+      state.index = (state.index + 1) % state.tracks.length;
+    }
+    if (track?.id) state.lastTrackId = track.id;
+  } else {
+    track = state.tracks[state.index % state.tracks.length] ?? null;
+    state.index = (state.index + 1) % state.tracks.length;
+    if (track?.id) state.lastTrackId = track.id;
+  }
+
   state.sinceJingle += 1;
   state.sinceAd += 1;
   return track;
@@ -1927,15 +1971,10 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
       const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.5;
       const isClip = (source?: string): boolean => source === 'jingle' || source === 'ad';
       const touchesJingle = isClip(cur.track.source) || isClip(next.track.source);
-      // DJ-микс (кнопка «Микс»): песни смешиваются длинным плавным кроссфейдом
-      // (и на авто-переходе, и при ручном переключении). Клипы (сэмпл/реклама)
-      // всегда переходят коротко (0.8 с), чтобы не «съедать» их звучание.
-      const mixBytes = Math.round(PCM_FRAME_BYTES * Math.max(0, Math.min(10, state.mixSeconds)));
-      const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : mixBytes > 0 ? mixBytes : XFADE_BYTES;
-      const urgentXfade = touchesJingle ? URGENT_XFADE_BYTES : mixBytes > 0 ? mixBytes : URGENT_XFADE_BYTES;
+      const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : XFADE_BYTES;
       const nearEnd = cur.ended && cur.queue.available <= normalXfade;
       if (nextReady && (urgent || nearEnd)) {
-        const wanted = urgent ? urgentXfade : normalXfade;
+        const wanted = urgent ? URGENT_XFADE_BYTES : normalXfade;
         const totalBytes = Math.max(
           Math.round(PCM_FRAME_BYTES * 0.4),
           Math.min(wanted, Math.max(cur.queue.available, Math.round(PCM_FRAME_BYTES * 0.3))),
@@ -2132,9 +2171,12 @@ function handlePlaylistControl(req: Request, res: Response): void {
     }
 
     if (mixParam !== undefined) {
-      // DJ-микс: длительность смешивания треков, сек (0 — обычные переходы).
+      // Режим «Микс»: 1 — случайный порядок и случайное переключение, 0 — по порядку.
       const value = Number(mixParam);
-      if (Number.isFinite(value)) state.mixSeconds = Math.max(0, Math.min(10, Math.round(value)));
+      if (Number.isFinite(value)) {
+        state.mixSeconds = value > 0 ? 1 : 0;
+        state.shuffleBag = [];
+      }
     }
 
     if (clipsParam !== undefined) {
@@ -2230,6 +2272,8 @@ function handlePlaylistStream(req: Request, res: Response): void {
     next: null,
     preparing: false,
     mixSeconds: 0,
+    shuffleBag: [],
+    lastTrackId: null,
     xfade: null,
     fadeIn: null,
     paused: false,
