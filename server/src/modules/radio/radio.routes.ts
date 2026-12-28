@@ -104,6 +104,8 @@ interface PlaylistState {
   token: string;
   /** id плейлиста — по нему приходит команда «переключить трек» с сайта. */
   playlistId: string | null;
+  /** Слот LIVE-станции (1 — /live, 2 — /warp); 0 — обычная плейлист-станция. */
+  slot: number;
   tracks: PlaylistTrack[];
   index: number;
   fetchedAt: number;
@@ -1013,6 +1015,8 @@ interface PlaylistManifest {
   jingle: JingleConfig | null;
   ad: JingleConfig | null;
   mixSeconds: number;
+  /** id плейлиста из манифеста (для слот-станций /live и /warp — чтобы заметить смену плейлиста). */
+  playlistId: string | null;
 }
 
 async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
@@ -1031,6 +1035,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
     jingle?: { every?: number; url?: string; duration?: number };
     ad?: { every?: number; url?: string; duration?: number };
     mix_seconds?: number;
+    playlist_id?: string | null;
   };
   const tracks = Array.isArray(data.tracks)
     ? data.tracks.filter(
@@ -1067,6 +1072,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
     jingle: clipConfig(data.jingle),
     ad: clipConfig(data.ad),
     mixSeconds: Number(data.mix_seconds) > 0 ? 1 : 0,
+    playlistId: typeof data.playlist_id === 'string' && data.playlist_id !== '' ? data.playlist_id : null,
   };
 }
 
@@ -1703,16 +1709,42 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
   if (state.tracks.length === 0 || Date.now() - state.fetchedAt > MANIFEST_TTL_MS) {
     try {
       const manifest = await fetchPlaylistManifest(state.token);
-      state.tracks = manifest.tracks;
+      const manifestPlaylistId = manifest.playlistId ?? state.playlistId;
+      if (state.slot > 0 && manifestPlaylistId !== state.playlistId) {
+        // LIVE-слот сменил плейлист: переключаем уже идущий поток на новый
+        // плейлист без разрыва — слушатели по ссылке слышат новый трек.
+        state.playlistId = manifestPlaylistId;
+        state.tracks = manifest.tracks;
+        state.index = 0;
+        state.shuffleBag = [];
+        state.lastTrackId = null;
+        state.sinceJingle = 0;
+        state.sinceAd = 0;
+        state.liveSeq = manifest.live?.seq ?? 0;
+        state.jump = manifest.live?.track
+          ? { trackId: manifest.live.track, seq: state.liveSeq }
+          : state.tracks[0]?.id
+            ? { trackId: state.tracks[0].id, seq: state.liveSeq }
+            : null;
+        state.urgent = true;
+        if (state.next) {
+          stopDecoder(state.next);
+          state.next = null;
+        }
+      } else {
+        state.playlistId = manifestPlaylistId;
+        state.tracks = manifest.tracks;
+        // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
+        const manifestSeq = manifest.live?.seq ?? 0;
+        if (manifest.live && manifestSeq > state.liveSeq) {
+          state.liveSeq = manifestSeq;
+          if (manifest.live.track) state.jump = { trackId: manifest.live.track, seq: manifestSeq };
+        }
+      }
       state.jingle = manifest.jingle;
       state.ad = manifest.ad;
       state.mixSeconds = manifest.mixSeconds;
       state.fetchedAt = Date.now();
-      // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
-      if (manifest.live && manifest.live.seq > state.liveSeq) {
-        state.liveSeq = manifest.live.seq;
-        if (manifest.live.track) state.jump = { trackId: manifest.live.track, seq: manifest.live.seq };
-      }
       if (state.index >= state.tracks.length) state.index = 0;
     } catch (error) {
       if (state.tracks.length === 0) {
@@ -2129,11 +2161,19 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const seekParam = queryString(req.query.seek);
   const clipsParam = queryString(req.query.clips);
   const mixParam = queryString(req.query.mix);
+  const slotParam = Number(queryString(req.query.slot) ?? 0) || 0;
 
   let matched = 0;
   for (const station of stations.values()) {
     const state = station.playlist;
-    if (!state || state.playlistId !== playlistId) continue;
+    if (!state) continue;
+    const bySlot = slotParam > 0 && state.slot === slotParam;
+    if (state.playlistId !== playlistId && !bySlot) continue;
+    if (bySlot) {
+      // Команда пришла для слота: даже если станция ещё не перечитала манифест,
+      // запоминаем новый плейлист — следующий прыжок перечитает манифест слота.
+      state.playlistId = playlistId;
+    }
     matched++;
 
     if (pauseParam !== undefined) {
@@ -2252,6 +2292,82 @@ function handlePlaylistStream(req: Request, res: Response): void {
   const station = getStation(stationKey, `playlist:${(playlistId ?? token).slice(0, 16)}…`, bitrate, {
     token,
     playlistId,
+    slot: 0,
+    tracks: [],
+    index: 0,
+    fetchedAt: 0,
+    running: false,
+    liveSeq: 0,
+    jump: null,
+    currentTitle: null,
+    trackAbort: null,
+    interrupted: false,
+    jingle: null,
+    sinceJingle: 0,
+    forceJingle: false,
+    ad: null,
+    sinceAd: 0,
+    forceAd: false,
+    urgent: false,
+    current: null,
+    next: null,
+    preparing: false,
+    mixSeconds: 0,
+    shuffleBag: [],
+    lastTrackId: null,
+    xfade: null,
+    fadeIn: null,
+    paused: false,
+    volume: 1,
+    eqPreset: 'flat',
+    eqGains: [0, 0, 0, 0, 0],
+    eq: null,
+    trackPlayedBytes: 0,
+    currentDuration: 0,
+    seekRequest: null,
+    encoder: null,
+  });
+
+  if (station.stopTimer) {
+    clearTimeout(station.stopTimer);
+    station.stopTimer = null;
+  }
+
+  res.on('close', () => detachClient(station, res));
+  res.on('error', () => detachClient(station, res));
+
+  if (station.started) {
+    station.clients.add(res);
+    writeStreamHead(res, bitrate);
+  } else {
+    station.waiting.add(res);
+  }
+
+  void runPlaylistStation(station);
+}
+
+/** LIVE-слот (/live, /warp): один поток, который сам следует за выбранным плейлистом. */
+function handleSlotStream(req: Request, res: Response): void {
+  if (String(req.params.key ?? '') !== RADIO_KEY) {
+    sendText(res, 404, 'Not found');
+    return;
+  }
+
+  const bitrate = parseBitrate(queryString(req.query.b));
+  const slot = Number(queryString(req.query.slot) ?? 1) === 2 ? 2 : 1;
+
+  if (req.method === 'HEAD') {
+    writeStreamHead(res, bitrate);
+    res.end();
+    return;
+  }
+
+  const token = slot === 2 ? 'warp' : 'live';
+  const stationKey = `slot|${bitrate}|${slot}`;
+  const station = getStation(stationKey, `slot:${slot}`, bitrate, {
+    token,
+    playlistId: null,
+    slot,
     tracks: [],
     index: 0,
     fetchedAt: 0,
@@ -2311,6 +2427,8 @@ radioRouter.get('/:key/stream.mp3', handleStream);
 radioRouter.head('/:key/stream.mp3', handleStream);
 radioRouter.get('/:key/playlist.mp3', handlePlaylistStream);
 radioRouter.head('/:key/playlist.mp3', handlePlaylistStream);
+radioRouter.get('/:key/live.mp3', handleSlotStream);
+radioRouter.head('/:key/live.mp3', handleSlotStream);
 radioRouter.get('/:key/playlist-control', handlePlaylistControl);
 radioRouter.post('/:key/playlist-control', handlePlaylistControl);
 
@@ -2324,11 +2442,15 @@ radioRouter.get('/:key/status', (req, res) => {
   // ?p=<playlistId> — отдаём только станцию этого плейлиста: пульт диджея
   // опрашивает статус каждые 1.5 с, лишние станции в ответе ему не нужны.
   const filterPlaylist = (queryString(req.query.p) ?? '').trim();
+  const filterSlot = Number(queryString(req.query.slot) ?? 0) || 0;
 
   const base = {
     ok: true,
     stations: [...stations.values()]
-      .filter((station) => filterPlaylist === '' || station.playlist?.playlistId === filterPlaylist)
+      .filter((station) => {
+        if (filterSlot > 0) return station.playlist?.slot === filterSlot;
+        return filterPlaylist === '' || station.playlist?.playlistId === filterPlaylist;
+      })
       .map((station) => ({
       bitrate: station.bitrate,
       upstream: station.upstream,
@@ -2344,6 +2466,7 @@ radioRouter.get('/:key/status', (req, res) => {
             index: station.playlist.index,
             running: station.playlist.running,
             playlistId: station.playlist.playlistId,
+            slot: station.playlist.slot,
             liveSeq: station.playlist.liveSeq,
             current: station.playlist.currentTitle,
             currentId: station.playlist.current?.track.id ?? null,
