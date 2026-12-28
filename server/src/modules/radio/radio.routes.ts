@@ -2187,11 +2187,12 @@ function handlePlaylistControl(req: Request, res: Response): void {
   for (const station of stations.values()) {
     const state = station.playlist;
     if (!state) continue;
+    // Команда слота бьёт ТОЛЬКО в станцию своего слота — эфиры /live и /warp независимы.
     const bySlot = slotParam > 0 && state.slot === slotParam;
-    if (state.playlistId !== playlistId && !bySlot) continue;
+    const byPlaylist = slotParam === 0 && state.slot === 0 && state.playlistId === playlistId;
+    if (!bySlot && !byPlaylist) continue;
     if (bySlot) {
-      // Команда пришла для слота: даже если станция ещё не перечитала манифест,
-      // запоминаем новый плейлист — следующий прыжок перечитает манифест слота.
+      // Даже если станция ещё не перечитала манифест — запоминаем новый плейлист слота.
       state.playlistId = playlistId;
     }
     matched++;
