@@ -46,8 +46,6 @@ const BITRATES = ['64', '96', '128', '160', '192'] as const;
 const DEFAULT_BITRATE = '128';
 
 const IDLE_STOP_MS = 15_000;
-/** LIVE-слоты (/live, /warp) держим тёплыми дольше: ссылка должна играть мгновенно. */
-const SLOT_IDLE_STOP_MS = 5 * 60_000;
 const RESTART_DELAY_MS = 1_500;
 const MAX_START_FAILURES = 3;
 const SLOW_CLIENT_LIMIT = 1_500_000;
@@ -602,7 +600,7 @@ function scheduleStop(station: Station): void {
   if (station.clients.size > 0 || station.waiting.size > 0) return;
   if (station.stopTimer) return;
 
-  const idleDelay = station.playlist && station.playlist.slot > 0 ? SLOT_IDLE_STOP_MS : IDLE_STOP_MS;
+  const idleDelay = IDLE_STOP_MS;
   station.stopTimer = setTimeout(() => {
     station.stopTimer = null;
     if (station.clients.size === 0 && station.waiting.size === 0) {
@@ -1906,15 +1904,8 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
   let credit = PCM_FRAME_BYTES * 0.8; // стартовый запас ~0.8 с, чтобы плеер сразу начал играть
   let lastTick = Date.now();
 
-  // LIVE-слоты (/live, /warp) продолжают играть в фоне без слушателей, пока
-  // станция «тёплая» (stopTimer): так ссылка зазвучит мгновенно при подключении,
-  // а пульт диджея видит реальную позицию эфира.
-  const keepWarm = state.slot > 0;
   while (!station.removed) {
-    if (!keepWarm && station.clients.size === 0 && station.waiting.size === 0) break;
-    if (keepWarm && station.clients.size === 0 && station.waiting.size === 0 && !station.stopTimer) {
-      scheduleStop(station);
-    }
+    if (station.clients.size === 0 && station.waiting.size === 0) break;
 
     // Перемотка текущего трека: перезапускаем его декодер с нужной секунды.
     if (state.seekRequest !== null) {
@@ -2172,16 +2163,6 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const clipsParam = queryString(req.query.clips);
   const mixParam = queryString(req.query.mix);
   const slotParam = Number(queryString(req.query.slot) ?? 0) || 0;
-
-  // Команда для LIVE-слота: если станция слота ещё не запущена (нет слушателей),
-  // поднимаем её сразу — эфир идёт в фоне, и ссылка зазвучит мгновенно при подключении.
-  if (slotParam > 0) {
-    const slotStation = ensureSlotStation(slotParam);
-    if (!slotStation.started && !slotStation.playlist?.running) {
-      void runPlaylistStation(slotStation);
-      scheduleStop(slotStation);
-    }
-  }
 
   let matched = 0;
   for (const station of stations.values()) {
