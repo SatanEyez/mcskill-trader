@@ -138,6 +138,8 @@ interface PlaylistState {
   next: PcmDecoder | null;
   /** Идёт подготовка следующего трека. */
   preparing: boolean;
+  /** DJ-микс: длительность смешивания треков на стыке, сек (0 — обычные переходы). */
+  mixSeconds: number;
   /** Активный кроссфейд между текущим и следующим треком. */
   xfade: { next: PcmDecoder; totalBytes: number; doneBytes: number } | null;
   /** Короткое нарастание громкости в начале трека. */
@@ -1006,6 +1008,7 @@ interface PlaylistManifest {
   live: { seq: number; track: string | null } | null;
   jingle: JingleConfig | null;
   ad: JingleConfig | null;
+  mixSeconds: number;
 }
 
 async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
@@ -1023,6 +1026,7 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
     live?: { seq?: number; track?: string | null };
     jingle?: { every?: number; url?: string; duration?: number };
     ad?: { every?: number; url?: string; duration?: number };
+    mix_seconds?: number;
   };
   const tracks = Array.isArray(data.tracks)
     ? data.tracks.filter(
@@ -1053,7 +1057,13 @@ async function fetchPlaylistManifest(token: string): Promise<PlaylistManifest> {
         }
       : null;
 
-  return { tracks, live, jingle: clipConfig(data.jingle), ad: clipConfig(data.ad) };
+  return {
+    tracks,
+    live,
+    jingle: clipConfig(data.jingle),
+    ad: clipConfig(data.ad),
+    mixSeconds: Math.max(0, Math.min(10, Number(data.mix_seconds) || 0)),
+  };
 }
 
 async function resolvePlaylistTrackUrl(track: PlaylistTrack): Promise<string | null> {
@@ -1229,7 +1239,7 @@ const PCM_RATE = 44100;
 const PCM_CHANNELS = 2;
 const PCM_FRAME_BYTES = PCM_RATE * PCM_CHANNELS * 2; // байт PCM в секунду
 const PCM_CHUNK_BYTES = 4096; // ~23 мс
-const PCM_MAX_QUEUE_BYTES = Math.round(PCM_FRAME_BYTES * 3.5);
+const PCM_MAX_QUEUE_BYTES = Math.round(PCM_FRAME_BYTES * 8);
 const XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 2.5); // кроссфейд между песнями, 2.5 с
 const URGENT_XFADE_BYTES = Math.round(PCM_FRAME_BYTES * 1.2); // ручное переключение / sample, 1.2 с
 // Джингл короткий (~10 с), поэтому в него/из него переходим быстро — 0.8 с,
@@ -1652,6 +1662,7 @@ async function prepareNextTrack(station: Station, binary: string): Promise<void>
       state.tracks = manifest.tracks;
       state.jingle = manifest.jingle;
       state.ad = manifest.ad;
+      state.mixSeconds = manifest.mixSeconds;
       state.fetchedAt = Date.now();
       // Резервный путь, если толчок с сайта не дошёл: live.seq в манифесте новее.
       if (manifest.live && manifest.live.seq > state.liveSeq) {
@@ -1875,10 +1886,10 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
       });
     }
 
-    // Возобновляем декодеры, когда буфер опустел до ~2.5 с — держим запас,
-    // чтобы не было «голодных» щелчков при сетевых заминках.
+    // Возобновляем декодеры, когда буфер опустел до ~5.5 с — держим запас
+    // (хватает и на длинный DJ-микс, и на сетевые заминки).
     for (const decoder of [state.current, state.next]) {
-      if (decoder && decoder.proc.stdout?.isPaused() && decoder.queue.available < PCM_FRAME_BYTES * 2.5) {
+      if (decoder && decoder.proc.stdout?.isPaused() && decoder.queue.available < PCM_FRAME_BYTES * 5.5) {
         decoder.proc.stdout.resume();
       }
     }
@@ -1916,10 +1927,15 @@ async function pumpPlaylist(station: Station, binary: string): Promise<void> {
       const nextReady = next.queue.available >= PCM_FRAME_BYTES * 0.5;
       const isClip = (source?: string): boolean => source === 'jingle' || source === 'ad';
       const touchesJingle = isClip(cur.track.source) || isClip(next.track.source);
-      const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : XFADE_BYTES;
+      // DJ-микс (кнопка «Микс»): песни смешиваются длинным плавным кроссфейдом
+      // (и на авто-переходе, и при ручном переключении). Клипы (сэмпл/реклама)
+      // всегда переходят коротко (0.8 с), чтобы не «съедать» их звучание.
+      const mixBytes = Math.round(PCM_FRAME_BYTES * Math.max(0, Math.min(10, state.mixSeconds)));
+      const normalXfade = touchesJingle ? JINGLE_XFADE_BYTES : mixBytes > 0 ? mixBytes : XFADE_BYTES;
+      const urgentXfade = touchesJingle ? URGENT_XFADE_BYTES : mixBytes > 0 ? mixBytes : URGENT_XFADE_BYTES;
       const nearEnd = cur.ended && cur.queue.available <= normalXfade;
       if (nextReady && (urgent || nearEnd)) {
-        const wanted = urgent ? URGENT_XFADE_BYTES : normalXfade;
+        const wanted = urgent ? urgentXfade : normalXfade;
         const totalBytes = Math.max(
           Math.round(PCM_FRAME_BYTES * 0.4),
           Math.min(wanted, Math.max(cur.queue.available, Math.round(PCM_FRAME_BYTES * 0.3))),
@@ -2073,6 +2089,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
   const gainsParam = queryString(req.query.g);
   const seekParam = queryString(req.query.seek);
   const clipsParam = queryString(req.query.clips);
+  const mixParam = queryString(req.query.mix);
 
   let matched = 0;
   for (const station of stations.values()) {
@@ -2114,6 +2131,12 @@ function handlePlaylistControl(req: Request, res: Response): void {
       continue;
     }
 
+    if (mixParam !== undefined) {
+      // DJ-микс: длительность смешивания треков, сек (0 — обычные переходы).
+      const value = Number(mixParam);
+      if (Number.isFinite(value)) state.mixSeconds = Math.max(0, Math.min(10, Math.round(value)));
+    }
+
     if (clipsParam !== undefined) {
       // Частота авто-клипов: «сэмпл,реклама» — каждые N и M треков (0 — выключено).
       const parts = clipsParam.split(',').map((value) => Number(value));
@@ -2142,6 +2165,7 @@ function handlePlaylistControl(req: Request, res: Response): void {
       || volumeParam !== undefined
       || eqParam !== undefined
       || clipsParam !== undefined
+      || mixParam !== undefined
     ) {
       continue;
     }
@@ -2205,6 +2229,7 @@ function handlePlaylistStream(req: Request, res: Response): void {
     current: null,
     next: null,
     preparing: false,
+    mixSeconds: 0,
     xfade: null,
     fadeIn: null,
     paused: false,
@@ -2282,6 +2307,7 @@ radioRouter.get('/:key/status', (req, res) => {
             sinceAd: station.playlist.sinceAd,
             jingleEvery: station.playlist.jingle?.every ?? null,
             adEvery: station.playlist.ad?.every ?? null,
+            mixSeconds: station.playlist.mixSeconds,
           }
         : null,
     })),
